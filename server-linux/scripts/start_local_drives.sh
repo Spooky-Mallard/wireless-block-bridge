@@ -64,7 +64,16 @@ DEVICES=(
     --device /dev/nvme0n1p2
 )
 
-CMD=("$BIN" "${DEVICES[@]}" --bind "$BIND_ADDR")
+KEY_HOME="${HOME}"
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    RESOLVED_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    if [[ -n "$RESOLVED_HOME" ]]; then
+        KEY_HOME="$RESOLVED_HOME"
+    fi
+fi
+IDENTITY_KEY="${KEY_HOME}/.config/wblk/server_ed25519.key"
+
+CMD=("$BIN" "${DEVICES[@]}" --bind "$BIND_ADDR" --identity-key "$IDENTITY_KEY")
 if [[ -n "$MODE_FLAG" ]]; then
     CMD+=("$MODE_FLAG")
 fi

@@ -17,7 +17,7 @@ use wblk_server::metrics::MetricsSnapshot;
 use wblk_server::protocol::{
     chunk_range, decode_write_ack, encode_read_req, HandshakeBody, Header, MsgType, NackBitmap,
     WriteAckStatus, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE, CHUNKS_PER_BLOCK, FLAG_END_OF_BLOCK,
-    HEADER_SIZE, MAX_UDP_PAYLOAD,
+    FLAG_SYNC_FLUSH, HEADER_SIZE, MAX_UDP_PAYLOAD,
 };
 use wblk_server::server::{run_server, ServerConfig, TargetSpec};
 
@@ -501,4 +501,144 @@ fn write_chunk_loss_nack_recovery() {
 
     // Ensure compilation didn't drop Instant usage warning if added later; keep clean.
     let _ = Instant::now();
+}
+
+#[test]
+fn duplicate_read_req_serves_from_tx_ring_without_reread() {
+    let srv = TestServerGuard::start("dup-read-req", &["local-ssd"]);
+    let (sock, mut sess, _body) = client_connect(srv.addr, &srv.identity_pk, 0);
+
+    const COUNT: u32 = 8;
+    for i in 0..COUNT {
+        let data = deterministic_block(i);
+        send_block_write(&sock, &mut sess, 100 + i, i, &data);
+        let (ack_hdr, ack_pt) = recv_decrypted(&sock, &mut sess);
+        assert_eq!(ack_hdr.msg_type, MsgType::WriteAck);
+        assert_eq!(decode_write_ack(&ack_pt).unwrap(), WriteAckStatus::Ok);
+    }
+
+    let mut wire = [0u8; MAX_UDP_PAYLOAD];
+    let req = encode_read_req(COUNT as u16).unwrap();
+
+    // First READ_REQ(seq=1, lba=0, count=8) reads 8 blocks from disk.
+    let n = sess
+        .seal_frame_into(MsgType::ReadReq, 0, 0, 1, 0, &req, &mut wire)
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+
+    let mut first_blocks: HashMap<u32, [u8; BLOCK_SIZE]> = HashMap::new();
+    let mut first_masks: HashMap<u32, u8> = HashMap::new();
+    for _ in 0..(COUNT as usize * CHUNKS_PER_BLOCK) {
+        let (hdr, pt) = recv_decrypted(&sock, &mut sess);
+        assert_eq!(hdr.msg_type, MsgType::DataChunk);
+        let (off, len) = chunk_range(hdr.chunk_idx).unwrap();
+        let blk = first_blocks.entry(hdr.lba).or_insert([0u8; BLOCK_SIZE]);
+        blk[off..off + len].copy_from_slice(&pt);
+        *first_masks.entry(hdr.lba).or_insert(0) |= 1 << hdr.chunk_idx;
+    }
+    for i in 0..COUNT {
+        assert_eq!(first_masks.get(&i), Some(&0b111));
+        assert_eq!(first_blocks[&i], deterministic_block(i));
+    }
+
+    let snap1 = srv.metrics_snapshot();
+    assert_eq!(snap1.blocks_read, COUNT as u64);
+    assert_eq!(snap1.data_chunks_sent, (COUNT as u64) * 3);
+
+    // Identical duplicate READ_REQ(seq=1, lba=0, count=8) must serve from TX ring.
+    let n = sess
+        .seal_frame_into(MsgType::ReadReq, 0, 0, 1, 0, &req, &mut wire)
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+
+    let mut second_blocks: HashMap<u32, [u8; BLOCK_SIZE]> = HashMap::new();
+    let mut second_masks: HashMap<u32, u8> = HashMap::new();
+    for _ in 0..(COUNT as usize * CHUNKS_PER_BLOCK) {
+        let (hdr, pt) = recv_decrypted(&sock, &mut sess);
+        assert_eq!(hdr.msg_type, MsgType::DataChunk);
+        let (off, len) = chunk_range(hdr.chunk_idx).unwrap();
+        let blk = second_blocks.entry(hdr.lba).or_insert([0u8; BLOCK_SIZE]);
+        blk[off..off + len].copy_from_slice(&pt);
+        *second_masks.entry(hdr.lba).or_insert(0) |= 1 << hdr.chunk_idx;
+    }
+    for i in 0..COUNT {
+        assert_eq!(second_masks.get(&i), Some(&0b111));
+        assert_eq!(second_blocks[&i], deterministic_block(i));
+    }
+
+    let snap2 = srv.metrics_snapshot();
+    assert_eq!(
+        snap2.blocks_read, COUNT as u64,
+        "duplicate READ_REQ must serve from TX ring without re-reading disk"
+    );
+    assert_eq!(snap2.data_chunks_sent, (COUNT as u64) * 6);
+}
+
+#[test]
+fn duplicate_write_chunks_are_deduplicated_after_commit() {
+    let srv = TestServerGuard::start("dup-write-chunks", &["local-ssd"]);
+    let (sock, mut sess, _body) = client_connect(srv.addr, &srv.identity_pk, 0);
+
+    let target_seq = 50u32;
+    let target_lba = 12u32;
+    let expected = deterministic_block(target_lba);
+    let mut wire = [0u8; MAX_UDP_PAYLOAD];
+
+    let send_all_chunks = |sock: &UdpSocket, sess: &mut SessionCrypto, wire: &mut [u8; MAX_UDP_PAYLOAD]| {
+        for c in 0..(CHUNKS_PER_BLOCK as u16) {
+            let (off, len) = chunk_range(c).unwrap();
+            let flags = if c == 2 {
+                FLAG_END_OF_BLOCK | FLAG_SYNC_FLUSH
+            } else {
+                0
+            };
+            let n = sess
+                .seal_frame_into(
+                    MsgType::WriteChunk,
+                    flags,
+                    c,
+                    target_seq,
+                    target_lba,
+                    &expected[off..off + len],
+                    wire,
+                )
+                .unwrap();
+            sock.send(&wire[..n]).unwrap();
+        }
+    };
+
+    send_all_chunks(&sock, &mut sess, &mut wire);
+    let (ack_hdr, ack_pt) = recv_decrypted(&sock, &mut sess);
+    assert_eq!(ack_hdr.msg_type, MsgType::WriteAck);
+    assert_eq!(ack_hdr.seq_id, target_seq);
+    assert_eq!(ack_hdr.lba, target_lba);
+    assert_eq!(decode_write_ack(&ack_pt).unwrap(), WriteAckStatus::Ok);
+
+    let snap1 = srv.metrics_snapshot();
+    assert_eq!(snap1.blocks_written, 1);
+
+    // Resend all 3 WRITE_CHUNKs for the already-committed (seq=50, lba=12).
+    send_all_chunks(&sock, &mut sess, &mut wire);
+    let (ack_hdr2, ack_pt2) = recv_decrypted(&sock, &mut sess);
+    assert_eq!(ack_hdr2.msg_type, MsgType::WriteAck);
+    assert_eq!(ack_hdr2.seq_id, target_seq);
+    assert_eq!(ack_hdr2.lba, target_lba);
+    assert_eq!(decode_write_ack(&ack_pt2).unwrap(), WriteAckStatus::Ok);
+
+    // Drain any extra ACKs in case chunks arrived in separate recv_batch calls.
+    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut buf = [0u8; 1500];
+    while let Ok(n) = sock.recv(&mut buf) {
+        let (hdr, pt) = sess.open_frame_in_place(&mut buf[..n]).unwrap();
+        assert_eq!(hdr.msg_type, MsgType::WriteAck);
+        assert_eq!(hdr.seq_id, target_seq);
+        assert_eq!(hdr.lba, target_lba);
+        assert_eq!(decode_write_ack(pt).unwrap(), WriteAckStatus::Ok);
+    }
+
+    let snap2 = srv.metrics_snapshot();
+    assert_eq!(
+        snap2.blocks_written, 1,
+        "duplicate WRITE_CHUNKs after commit must not re-write or re-flush disk"
+    );
 }

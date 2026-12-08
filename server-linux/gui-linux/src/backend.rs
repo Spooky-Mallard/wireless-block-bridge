@@ -132,14 +132,33 @@ pub fn check_net_buffers() -> NetBufferStatus {
     }
 }
 
+fn is_rotational_device(kname: &str) -> bool {
+    let sys_entry = PathBuf::from("/sys/class/block").join(kname);
+    let direct = sys_entry.join("queue/rotational");
+    if let Ok(s) = fs::read_to_string(&direct) {
+        return s.trim() == "1";
+    }
+    if let Ok(canon) = fs::canonicalize(&sys_entry) {
+        if let Some(parent) = canon.parent() {
+            if let Ok(s) = fs::read_to_string(parent.join("queue/rotational")) {
+                return s.trim() == "1";
+            }
+        }
+    }
+    false
+}
+
 pub fn scan_local_drives() -> Vec<LocalDriveItem> {
     let mut discovered = discover_local_drives();
     discovered.sort_by(|a, b| {
         let a_safe = a.protected_reason.is_none();
         let b_safe = b.protected_reason.is_none();
+        let a_rot = is_rotational_device(&a.kname);
+        let b_rot = is_rotational_device(&b.kname);
         b_safe
             .cmp(&a_safe)
             .then_with(|| b.is_partition.cmp(&a.is_partition))
+            .then_with(|| a_rot.cmp(&b_rot))
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             .then_with(|| a.kname.cmp(&b.kname))
     });
@@ -181,5 +200,19 @@ mod tests {
         let items = scan_local_drives();
         assert!(!items.is_empty());
         assert!(items.iter().any(|d| d.protected_reason.is_some()));
+
+        let safe_parts: Vec<&LocalDriveItem> = items
+            .iter()
+            .filter(|d| d.protected_reason.is_none() && d.is_partition)
+            .collect();
+        if let (Some(first_hdd), Some(last_ssd)) = (
+            safe_parts.iter().position(|d| is_rotational_device(&d.kname)),
+            safe_parts.iter().rposition(|d| !is_rotational_device(&d.kname)),
+        ) {
+            assert!(
+                last_ssd < first_hdd,
+                "SSD partitions must sort ahead of rotational HDD partitions"
+            );
+        }
     }
 }

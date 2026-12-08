@@ -3,7 +3,7 @@
 //! directly into/from slots without intermediate copies.
 
 use crate::protocol::{
-    chunk_range, NackBitmap, CHUNKS_PER_BLOCK, FLAG_SYNC_FLUSH, SERVER_RING_BLOCKS,
+    chunk_range, NackBitmap, WriteAckStatus, CHUNKS_PER_BLOCK, FLAG_SYNC_FLUSH, SERVER_RING_BLOCKS,
 };
 use crate::storage::AlignedBlock;
 
@@ -67,9 +67,15 @@ impl TxRingBuffer {
             None
         }
     }
+
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.valid = false;
+        }
+    }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct WriteSlot {
     pub block: AlignedBlock,
     pub seq_id: u32,
@@ -77,6 +83,23 @@ pub struct WriteSlot {
     pub chunk_mask: u8,
     pub sync_flush: bool,
     pub active: bool,
+    pub committed: bool,
+    pub committed_status: WriteAckStatus,
+}
+
+impl Default for WriteSlot {
+    fn default() -> Self {
+        Self {
+            block: AlignedBlock::zeroed(),
+            seq_id: 0,
+            lba: 0,
+            chunk_mask: 0,
+            sync_flush: false,
+            active: false,
+            committed: false,
+            committed_status: WriteAckStatus::Ok,
+        }
+    }
 }
 
 pub enum WriteChunkOutcome {
@@ -85,6 +108,10 @@ pub enum WriteChunkOutcome {
     Complete {
         lba: u32,
         sync_flush: bool,
+    },
+    AlreadyCommitted {
+        lba: u32,
+        status: WriteAckStatus,
     },
     InvalidChunkLen,
 }
@@ -131,12 +158,19 @@ impl WriteReassembler {
         }
 
         let slot = &mut self.slots[Self::index(seq_id)];
+        if slot.committed && slot.seq_id == seq_id && slot.lba == lba {
+            return WriteChunkOutcome::AlreadyCommitted {
+                lba,
+                status: slot.committed_status,
+            };
+        }
         if !slot.active || slot.seq_id != seq_id || slot.lba != lba {
             slot.seq_id = seq_id;
             slot.lba = lba;
             slot.chunk_mask = 0;
             slot.sync_flush = false;
             slot.active = true;
+            slot.committed = false;
         }
 
         slot.block.data[off..off + expected_len].copy_from_slice(payload);
@@ -174,10 +208,29 @@ impl WriteReassembler {
         }
     }
 
+    pub fn mark_committed(&mut self, seq_id: u32, lba: u32, status: WriteAckStatus) {
+        let slot = &mut self.slots[Self::index(seq_id)];
+        if slot.seq_id == seq_id && slot.lba == lba {
+            slot.active = false;
+            slot.chunk_mask = 0;
+            slot.committed = true;
+            slot.committed_status = status;
+        }
+    }
+
     pub fn clear_slot(&mut self, seq_id: u32) {
         let slot = &mut self.slots[Self::index(seq_id)];
         if slot.seq_id == seq_id {
             slot.active = false;
+            slot.committed = false;
+            slot.chunk_mask = 0;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.active = false;
+            slot.committed = false;
             slot.chunk_mask = 0;
         }
     }
@@ -237,5 +290,61 @@ mod tests {
         assert_eq!(blk.data[CHUNK0_SIZE + CHUNK1_SIZE], 3);
         wr.clear_slot(10);
         assert!(wr.block_for_commit(10).is_none());
+    }
+
+    #[test]
+    fn write_reassembler_deduplicates_already_committed_retries() {
+        let mut wr = WriteReassembler::new();
+        assert!(matches!(
+            wr.insert_chunk(10, 50, 0, 0, &[1u8; CHUNK0_SIZE]),
+            WriteChunkOutcome::Pending
+        ));
+        assert!(matches!(
+            wr.insert_chunk(10, 50, 1, 0, &[2u8; CHUNK1_SIZE]),
+            WriteChunkOutcome::Pending
+        ));
+        assert!(matches!(
+            wr.insert_chunk(10, 50, 2, FLAG_SYNC_FLUSH, &[3u8; CHUNK2_SIZE]),
+            WriteChunkOutcome::Complete {
+                lba: 50,
+                sync_flush: true
+            }
+        ));
+
+        wr.mark_committed(10, 50, WriteAckStatus::Ok);
+
+        // Retried chunks for the same (seq_id, lba) must short-circuit to AlreadyCommitted.
+        for (c, len, val) in [
+            (0u16, CHUNK0_SIZE, 9u8),
+            (1u16, CHUNK1_SIZE, 9u8),
+            (2u16, CHUNK2_SIZE, 9u8),
+        ] {
+            let buf = vec![val; len];
+            assert!(matches!(
+                wr.insert_chunk(10, 50, c, FLAG_SYNC_FLUSH, &buf),
+                WriteChunkOutcome::AlreadyCommitted {
+                    lba: 50,
+                    status: WriteAckStatus::Ok
+                }
+            ));
+        }
+
+        // Wrapping seq_id (10 + 256) reuses the slot cleanly as a fresh write.
+        let next_seq = 10 + (SERVER_RING_BLOCKS as u32);
+        assert!(matches!(
+            wr.insert_chunk(next_seq, 50, 0, 0, &[4u8; CHUNK0_SIZE]),
+            WriteChunkOutcome::Pending
+        ));
+        assert!(matches!(
+            wr.insert_chunk(next_seq, 50, 1, 0, &[5u8; CHUNK1_SIZE]),
+            WriteChunkOutcome::Pending
+        ));
+        assert!(matches!(
+            wr.insert_chunk(next_seq, 50, 2, 0x01, &[6u8; CHUNK2_SIZE]),
+            WriteChunkOutcome::Complete {
+                lba: 50,
+                sync_flush: false
+            }
+        ));
     }
 }

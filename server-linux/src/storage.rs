@@ -421,6 +421,60 @@ impl BlockDevice {
         Ok(())
     }
 
+    /// Reads multiple contiguous 4,096-byte aligned blocks in a single coalesced `pread` loop.
+    pub fn read_blocks_contiguous(
+        &self,
+        start_lba: u32,
+        dst: &mut [AlignedBlock],
+    ) -> Result<(), StorageError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end_lba = (start_lba as u64)
+            .checked_add(dst.len() as u64)
+            .ok_or(StorageError::OutOfRange {
+                lba: start_lba,
+                total_blocks: self.total_blocks,
+            })?;
+        if end_lba > self.total_blocks {
+            return Err(StorageError::OutOfRange {
+                lba: end_lba.saturating_sub(1).min(u32::MAX as u64) as u32,
+                total_blocks: self.total_blocks,
+            });
+        }
+        debug_assert_eq!(std::mem::size_of::<AlignedBlock>(), BLOCK_SIZE);
+
+        let base_offset = (start_lba as u64) * (BLOCK_SIZE as u64);
+        let total_len = dst.len() * BLOCK_SIZE;
+        let buf_ptr = dst.as_mut_ptr() as *mut u8;
+        let mut done = 0usize;
+        while done < total_len {
+            let n = unsafe {
+                libc::pread(
+                    self.fd,
+                    buf_ptr.add(done) as *mut libc::c_void,
+                    total_len - done,
+                    (base_offset + done as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(StorageError::Io(err));
+            }
+            if n == 0 {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during O_DIRECT pread",
+                )));
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
     pub fn write_block(&self, lba: u32, buf: &AlignedBlock) -> Result<(), StorageError> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
@@ -543,6 +597,42 @@ mod tests {
 
         assert!(matches!(
             dev.read_block(1024, &mut rbuf),
+            Err(StorageError::OutOfRange { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o_direct_contiguous_multi_block_read() {
+        let dir = PathBuf::from("target/test-images/unit-storage-contig");
+        let _ = fs::remove_dir_all(&dir);
+        let img = dir.join("contig.img");
+
+        let dev = BlockDevice::create_or_open_test_image(&img, 4, false, false).unwrap();
+        assert!(dev.is_o_direct(), "expected O_DIRECT on ext4 workspace");
+        assert_eq!(dev.total_blocks(), 1024);
+
+        for i in 0..4u32 {
+            let mut wbuf = AlignedBlock::zeroed();
+            wbuf.data.fill((0xA0 + i as u8).wrapping_add(1));
+            wbuf.data[0..4].copy_from_slice(&i.to_le_bytes());
+            dev.write_block(10 + i, &wbuf).unwrap();
+        }
+        dev.flush().unwrap();
+
+        let mut rbufs = vec![AlignedBlock::zeroed(); 4];
+        dev.read_blocks_contiguous(10, &mut rbufs).unwrap();
+        for (i, blk) in rbufs.iter().enumerate() {
+            assert_eq!(&blk.data[0..4], &(i as u32).to_le_bytes());
+            assert_eq!(blk.data[4], (0xA0 + i as u8).wrapping_add(1));
+        }
+
+        // Empty slice succeeds immediately.
+        dev.read_blocks_contiguous(10, &mut []).unwrap();
+
+        // Out-of-range multi-block read is rejected.
+        assert!(matches!(
+            dev.read_blocks_contiguous(1022, &mut rbufs),
             Err(StorageError::OutOfRange { .. })
         ));
         let _ = fs::remove_dir_all(&dir);
