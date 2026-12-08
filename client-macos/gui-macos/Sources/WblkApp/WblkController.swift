@@ -32,6 +32,7 @@ final class WblkController: ObservableObject {
     @Published var logs: [LogEntry] = []
 
     private var mountProcesses: [Int: Process] = [:]
+    private var mountingDriveIds: Set<Int> = []
     private var benchmarkProcess: Process?
 
     init() {
@@ -283,7 +284,7 @@ final class WblkController: ObservableObject {
 
         for idx in drives.indices {
             let drive = drives[idx]
-            if case .mounting = drive.status {
+            if mountingDriveIds.contains(drive.id) {
                 continue
             }
             let expectedImgName = drive.imageFileName
@@ -331,7 +332,8 @@ final class WblkController: ObservableObject {
 
     func mountDrive(_ drive: RemoteDrive) async {
         guard let idx = drives.firstIndex(where: { $0.id == drive.id }) else { return }
-        guard !drives[idx].status.isBusyOrMounted else { return }
+        guard !mountingDriveIds.contains(drive.id) else { return }
+        if case .mountedVolume = drives[idx].status { return }
         guard let mountBin = findBinary("wblk-mount") else {
             drives[idx].status = .error("wblk-mount binary missing")
             return
@@ -343,6 +345,8 @@ final class WblkController: ObservableObject {
         let mp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
         let imgPath = (mp as NSString).appendingPathComponent(drive.imageFileName)
 
+        mountingDriveIds.insert(drive.id)
+        defer { mountingDriveIds.remove(drive.id) }
         drives[idx].status = .mounting
         log(.info, source: "mount", "Mounting drive #\(drive.id) (\(drive.label)) [\(readOnly ? "RO" : "RW")] at \(mp)...")
 
@@ -406,7 +410,7 @@ final class WblkController: ObservableObject {
 
             // Wait up to 8 seconds for NFS mount to appear
             var nfsReady = false
-            for _ in 0..<40 {
+            for _ in 0..<80 {
                 if !proc.isRunning { break }
                 let mounted = await Task.detached {
                     Self.inspectSystemMounts().nfsMountpoints.contains(mp)
@@ -415,19 +419,22 @@ final class WblkController: ObservableObject {
                     nfsReady = true
                     break
                 }
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                try? await Task.sleep(nanoseconds: 100_000_000)
             }
 
             if !nfsReady {
                 if proc.isRunning { proc.interrupt() }
-                drives[idx].status = .error("Timed out waiting for NFS loopback mount")
+                mountingDriveIds.remove(drive.id)
+                if let i = drives.firstIndex(where: { $0.id == drive.id }) {
+                    drives[i].status = .error("Timed out waiting for NFS loopback mount")
+                }
                 log(.err, source: "mount", "Timed out waiting for NFS mount at \(mp)")
                 return
             }
         }
 
         // Now attach the raw image into /Volumes via hdiutil
-        var hdiArgs = ["attach", "-imagekey", "diskimage-class=CRawDiskImage"]
+        var hdiArgs = ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-noverify"]
         if readOnly { hdiArgs.append("-readonly") }
         hdiArgs.append(imgPath)
 
@@ -443,11 +450,14 @@ final class WblkController: ObservableObject {
             log(.ok, source: drive.label, "Attached in Finder: \(attachRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
+        mountingDriveIds.remove(drive.id)
         await refreshSystemMounts()
     }
 
     func mountAllDrives() async {
-        for drive in drives where !drive.status.isBusyOrMounted {
+        for drive in drives {
+            if case .mountedVolume = drive.status { continue }
+            if mountingDriveIds.contains(drive.id) { continue }
             await mountDrive(drive)
         }
     }
@@ -710,7 +720,7 @@ final class WblkController: ObservableObject {
            let images = root["images"] as? [[String: Any]] {
             for img in images {
                 guard let imagePath = img["image-path"] as? String else { continue }
-                let writable = (img["writeable"] as? Bool) ?? false
+                let writable = (img["writeable"] as? Bool) ?? ((img["writeable"] as? Int) == 1)
                 let entities = (img["system-entities"] as? [[String: Any]]) ?? []
                 let dev = entities.compactMap { $0["dev-entry"] as? String }.first ?? ""
                 let vol = entities.compactMap { $0["mount-point"] as? String }.first

@@ -281,6 +281,10 @@ private struct DriveCardView: View {
                 .buttonStyle(SecondaryButtonStyle())
                 .disabled(true)
         case .loopbackOnly(let mp, _):
+            Button("Attach") {
+                Task { await controller.mountDrive(drive) }
+            }
+            .buttonStyle(PrimaryButtonStyle())
             Button("Open") { controller.openInFinder(path: mp) }
                 .buttonStyle(SecondaryButtonStyle())
             Button("Eject") {
