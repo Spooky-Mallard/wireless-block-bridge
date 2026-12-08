@@ -260,7 +260,7 @@ impl Drop for NfsLoopbackServer {
 pub fn mount_macos_nfs(port: u16, mountpoint: &Path, read_only: bool) -> io::Result<()> {
     std::fs::create_dir_all(mountpoint)?;
     let mut opts = format!(
-        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=262144,wsize=131072,soft,timeo=300,retrans=5"
+        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=262144,wsize=131072,soft,timeo=80,retrans=2"
     );
     if read_only {
         opts.push_str(",rdonly");

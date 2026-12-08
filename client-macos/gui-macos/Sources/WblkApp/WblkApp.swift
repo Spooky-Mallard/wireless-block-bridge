@@ -44,6 +44,10 @@ struct WblkApp: App {
                     controller.openSetupWizard()
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+                Divider()
+                Button("Restart Finder") {
+                    controller.restartFinder()
+                }
             }
         }
 
@@ -211,6 +215,10 @@ private struct MenuBarContent: View {
             Task { await controller.ejectAllDrives() }
         }
         .disabled(controller.mountedCount == 0)
+
+        Button("Restart Finder") {
+            controller.restartFinder()
+        }
 
         Divider()
         Button("Open Wireless Block Bridge") {

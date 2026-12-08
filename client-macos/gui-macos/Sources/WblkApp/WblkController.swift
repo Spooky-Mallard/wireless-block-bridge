@@ -403,8 +403,11 @@ final class WblkController: ObservableObject {
             pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
                 guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+                let lines = str.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
                 Task { @MainActor [weak self] in
-                    for line in str.components(separatedBy: .newlines) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    for line in lines {
                         self?.log(.info, source: driveLabel, line)
                     }
                 }
@@ -428,12 +431,12 @@ final class WblkController: ObservableObject {
                 return
             }
 
-            // Wait up to 8 seconds for NFS mount to appear
+            // Wait up to 8 seconds for NFS mount to appear (lightweight /sbin/mount check only)
             var nfsReady = false
             for _ in 0..<80 {
                 if !proc.isRunning { break }
                 let mounted = await Task.detached {
-                    Self.inspectSystemMounts().nfsMountpoints.contains(mp)
+                    Self.isNfsMounted(mp)
                 }.value
                 if mounted {
                     nfsReady = true
@@ -444,23 +447,29 @@ final class WblkController: ObservableObject {
 
             if !nfsReady {
                 if proc.isRunning { proc.interrupt() }
+                let reason = logs.last(where: { $0.source == driveLabel })?.message
+                    ?? "Timed out waiting for NFS loopback mount"
                 mountingDriveIds.remove(drive.id)
                 if let i = drives.firstIndex(where: { $0.id == drive.id }) {
-                    drives[i].status = .error("Timed out waiting for NFS loopback mount")
+                    drives[i].status = .error(reason)
                 }
-                log(.err, source: "mount", "Timed out waiting for NFS mount at \(mp)")
+                log(.err, source: "mount", "Mount failed at \(mp): \(reason)")
                 return
             }
         }
 
-        // Now attach the raw image into /Volumes via hdiutil
+        // Now attach the raw image into /Volumes via hdiutil (35s watchdog so UI never hangs)
         var hdiArgs = ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-noverify"]
         if readOnly { hdiArgs.append("-readonly") }
         hdiArgs.append(imgPath)
 
         log(.info, source: drive.label, "Attaching raw volume via hdiutil...")
         let attachRes = await Task.detached(priority: .userInitiated) {
-            Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: hdiArgs)
+            Self.runSimpleCommand(
+                executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                arguments: hdiArgs,
+                timeoutSeconds: 35
+            )
         }.value
 
         if attachRes.exitCode != 0 {
@@ -611,6 +620,7 @@ final class WblkController: ObservableObject {
 
         parseCatalogOutput(res.stdout)
         isConnected = true
+        serverPubkeyInput = ""
         loadKnownServers()
         await refreshSystemMounts()
         let rttStr = lastHandshakeMs.map { String(format: "%.1f ms", $0) } ?? "OK"
@@ -774,6 +784,20 @@ final class WblkController: ObservableObject {
         log(.info, source: "host", line)
     }
 
+    func restartFinder() {
+        log(.warn, source: "system", "Restarting Finder...")
+        Task.detached {
+            _ = Self.runSimpleCommand(
+                executable: URL(fileURLWithPath: "/usr/bin/killall"),
+                arguments: ["Finder"],
+                timeoutSeconds: 5
+            )
+            await MainActor.run {
+                self.log(.ok, source: "system", "Finder restarted.")
+            }
+        }
+    }
+
     // MARK: - Benchmark Runner
 
     func runBenchmark() {
@@ -904,7 +928,11 @@ final class WblkController: ObservableObject {
         let attachedImages: [AttachedImage]
     }
 
-    nonisolated private static func runSimpleCommand(executable: URL, arguments: [String]) -> CommandOutput {
+    nonisolated private static func runSimpleCommand(
+        executable: URL,
+        arguments: [String],
+        timeoutSeconds: Double? = nil
+    ) -> CommandOutput {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = arguments
@@ -919,15 +947,41 @@ final class WblkController: ObservableObject {
         } catch {
             return CommandOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
+
+        var timedOut = false
+        var watchdog: DispatchWorkItem?
+        if let timeoutSeconds {
+            let item = DispatchWorkItem {
+                if proc.isRunning {
+                    timedOut = true
+                    proc.terminate()
+                }
+            }
+            watchdog = item
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+        }
+
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        watchdog?.cancel()
 
+        let stderrStr = String(data: errData, encoding: .utf8) ?? ""
         return CommandOutput(
-            exitCode: proc.terminationStatus,
+            exitCode: timedOut ? -2 : proc.terminationStatus,
             stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            stderr: timedOut ? "Command timed out after \(Int(timeoutSeconds ?? 0))s. \(stderrStr)" : stderrStr
         )
+    }
+
+    nonisolated private static func isNfsMounted(_ mp: String) -> Bool {
+        let mountOut = runSimpleCommand(
+            executable: URL(fileURLWithPath: "/sbin/mount"),
+            arguments: [],
+            timeoutSeconds: 3
+        )
+        let needle = "127.0.0.1:/ on \(mp) (nfs"
+        return mountOut.stdout.components(separatedBy: .newlines).contains { $0.contains(needle) }
     }
 
     nonisolated private static func inspectSystemMounts() -> SystemMountSnapshot {
