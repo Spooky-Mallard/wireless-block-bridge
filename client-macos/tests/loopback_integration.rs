@@ -761,6 +761,16 @@ fn nfsv3_loopback_rpc_mount_read_write_roundtrip() {
     let disk_fh_len = u32::from_be_bytes(look_res[4..8].try_into().unwrap()) as usize;
     let disk_fh = look_res[8..8 + disk_fh_len].to_vec();
 
+    // 2b. NFSv3 ACCESS on disk_fh must grant READ | MODIFY | EXTEND (0x000D) for O_RDWR
+    let mut acc_args = XdrEnc::new();
+    acc_args.opaque(&disk_fh);
+    acc_args.u32(0x000D);
+    let acc_res = rpc_call(&mut stream, 20, 100_003, 3, 4, &acc_args.buf);
+    assert_eq!(u32::from_be_bytes(acc_res[0..4].try_into().unwrap()), 0);
+    // status (4) + post_op_attr (4 + 84 = 88) -> access mask at offset 92
+    let granted = u32::from_be_bytes(acc_res[92..96].try_into().unwrap());
+    assert_eq!(granted, 0x000D);
+
     // 3. NFSv3 WRITE unaligned 5000 bytes at offset 500 (spans LBA 0 and LBA 1)
     let payload: Vec<u8> = (0..5000u32).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
     let mut wr_args = XdrEnc::new();

@@ -143,7 +143,7 @@ impl NfsContext {
                 (NF3DIR, mode, 2, 4096u64, FILEID_ROOT)
             }
             HandleKind::Disk => {
-                let mode = if info.read_only { 0o444 } else { 0o644 };
+                let mode = if info.read_only { 0o444 } else { 0o666 };
                 (NF3REG, mode, 1, info.total_bytes(), FILEID_DISK)
             }
             HandleKind::Info => (NF3REG, 0o444, 1, self.info_bytes.len() as u64, FILEID_INFO),
@@ -537,19 +537,23 @@ fn handle_nfs3(ctx: &NfsContext, proc_num: u32, dec: &mut XdrDec, out: &mut XdrE
                     if ro {
                         ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE
                     } else {
-                        ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE | ACCESS3_MODIFY
+                        ACCESS3_READ
+                            | ACCESS3_LOOKUP
+                            | ACCESS3_EXECUTE
+                            | ACCESS3_MODIFY
+                            | ACCESS3_EXTEND
+                            | ACCESS3_DELETE
                     }
                 }
                 HandleKind::Disk => {
                     if ro {
                         ACCESS3_READ
                     } else {
-                        ACCESS3_READ | ACCESS3_MODIFY
+                        ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND
                     }
                 }
                 HandleKind::Info => ACCESS3_READ,
             };
-            let _ = (ACCESS3_EXTEND, ACCESS3_DELETE);
             out.u32(NFS3_OK);
             ctx.write_post_op_attr(out, Some(kind));
             out.u32(requested & allowed);
