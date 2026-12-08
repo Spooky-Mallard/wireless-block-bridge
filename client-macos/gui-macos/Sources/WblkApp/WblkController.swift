@@ -1,0 +1,727 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+@MainActor
+final class WblkController: ObservableObject {
+    @Published var selectedTab: AppTab = .drives
+    @Published var serverAddress: String = "192.168.100.118:9876"
+    @Published var serverPubkeyInput: String = ""
+    @Published var tofuEnabled: Bool = true
+    @Published var windowBlocks: Int = 32
+    @Published var mountBaseDir: String = (NSHomeDirectory() as NSString).appendingPathComponent("mnt/wblk")
+
+    @Published var isScanning: Bool = false
+    @Published var isConnected: Bool = false
+    @Published var lastHandshakeMs: Double?
+    @Published var activeServerPubkey: String = ""
+    @Published var sessionFingerprint: String = ""
+    @Published var lastError: String?
+
+    @Published var drives: [RemoteDrive] = []
+    @Published var knownServers: [KnownServerEntry] = []
+
+    @Published var isBenchmarking: Bool = false
+    @Published var benchDriveId: Int = 0
+    @Published var benchSizeMB: Int = 16
+    @Published var benchWindow: Int = 32
+    @Published var benchReadOnly: Bool = true
+    @Published var benchPrefetch: Bool = true
+    @Published var benchResults: [BenchPhaseResult] = []
+
+    @Published var logs: [LogEntry] = []
+
+    private var mountProcesses: [Int: Process] = [:]
+    private var benchmarkProcess: Process?
+
+    init() {
+        loadKnownServers()
+        Task {
+            await refreshSystemMounts()
+            if !knownServers.isEmpty {
+                await scanDrives()
+            }
+        }
+    }
+
+    var knownServersPath: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".config/wblk/known_servers")
+    }
+
+    var mountedCount: Int {
+        drives.filter { $0.status.isBusyOrMounted }.count
+    }
+
+    func log(_ level: LogLevel, source: String, _ message: String) {
+        let entry = LogEntry(timestamp: Date(), level: level, source: source, message: message)
+        logs.append(entry)
+        if logs.count > 1000 {
+            logs.removeFirst(logs.count - 1000)
+        }
+    }
+
+    func clearLogs() {
+        logs.removeAll()
+    }
+
+    func copyToClipboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func openInFinder(path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    // MARK: - Binary Lookup
+
+    nonisolated func findBinary(_ name: String) -> URL? {
+        var candidates: [URL] = []
+
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("bin").appendingPathComponent(name))
+        }
+
+        // Walk up from executable URL in case running via `swift run`
+        var dir = Bundle.main.executableURL?.deletingLastPathComponent()
+        for _ in 0..<8 {
+            guard let d = dir else { break }
+            candidates.append(d.appendingPathComponent("target/release/\(name)"))
+            candidates.append(d.appendingPathComponent("client-macos/target/release/\(name)"))
+            dir = d.deletingLastPathComponent()
+        }
+
+        // Workspace default fallback
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        candidates.append(
+            home.appendingPathComponent("Spooky/Programming/Projects/wireless-block-bridge/client-macos/target/release/\(name)")
+        )
+
+        for url in candidates {
+            if FileManager.default.isExecutableFile(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Known Servers (~/.config/wblk/known_servers)
+
+    func loadKnownServers() {
+        let path = knownServersPath
+        guard FileManager.default.fileExists(atPath: path),
+              let content = try? String(contentsOfFile: path, encoding: .utf8)
+        else {
+            knownServers = []
+            return
+        }
+
+        var items: [KnownServerEntry] = []
+        for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2 {
+                items.append(KnownServerEntry(endpoint: String(parts[0]), pubkey: String(parts[1])))
+            }
+        }
+        knownServers = items
+    }
+
+    func saveKnownServer(endpoint: String, pubkey: String) {
+        let ep = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pk = pubkey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ep.isEmpty, !pk.isEmpty else { return }
+
+        var updated = knownServers.filter { $0.endpoint != ep }
+        updated.append(KnownServerEntry(endpoint: ep, pubkey: pk))
+        updated.sort { $0.endpoint < $1.endpoint }
+        writeKnownServersFile(updated)
+        knownServers = updated
+        log(.ok, source: "trust", "Pinned Ed25519 key for \(ep)")
+    }
+
+    func removeKnownServer(endpoint: String) {
+        let updated = knownServers.filter { $0.endpoint != endpoint }
+        writeKnownServersFile(updated)
+        knownServers = updated
+        log(.warn, source: "trust", "Removed pinned key for \(endpoint)")
+    }
+
+    private func writeKnownServersFile(_ items: [KnownServerEntry]) {
+        let url = URL(fileURLWithPath: knownServersPath)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        var text = "# Wireless Block Bridge (WBLK) pinned Ed25519 server identity keys\n"
+        for item in items {
+            text += "\(item.endpoint) \(item.pubkey)\n"
+        }
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    // MARK: - Scan Drives
+
+    func scanDrives() async {
+        guard !isScanning else { return }
+        guard let benchBin = findBinary("wblk-bench") else {
+            let msg = "Could not locate wblk-bench binary."
+            lastError = msg
+            log(.err, source: "scan", msg)
+            return
+        }
+
+        isScanning = true
+        lastError = nil
+        let targetAddr = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manualKey = serverPubkeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPinned = knownServers.contains { $0.endpoint == targetAddr }
+        let useTofu = tofuEnabled && manualKey.isEmpty && !isPinned
+
+        var args = ["--server", targetAddr, "--list-drives"]
+        if !manualKey.isEmpty {
+            args.append(contentsOf: ["--server-pubkey", manualKey])
+        } else if useTofu {
+            args.append("--tofu")
+        }
+
+        log(.info, source: "scan", "Connecting to \(targetAddr)...")
+
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runSimpleCommand(executable: benchBin, arguments: args)
+        }.value
+
+        isScanning = false
+
+        if result.exitCode != 0 {
+            isConnected = false
+            let errText = result.stderr.isEmpty ? result.stdout : result.stderr
+            let msg = errText.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastError = msg
+            log(.err, source: "scan", msg)
+            return
+        }
+
+        parseCatalogOutput(result.stdout)
+        isConnected = true
+        loadKnownServers()
+        await refreshSystemMounts()
+        log(.ok, source: "scan", "Discovered \(drives.count) exported drive(s) on \(targetAddr)")
+    }
+
+    private func parseCatalogOutput(_ output: String) {
+        let prevStates = Dictionary(uniqueKeysWithValues: drives.map { ($0.id, ($0.mountReadOnly, $0.status)) })
+        var parsedDrives: [RemoteDrive] = []
+
+        let drivePattern = try? NSRegularExpression(
+            pattern: #"drive_id=(\d+)\s*\|\s*(.+?)\s*\|\s*([0-9.]+)\s+GiB\s+\((\d+)\s+x\s+(\d+)B\)\s*\|\s*(RW|RO)\s*\|\s*O_DIRECT=(true|false)"#
+        )
+
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Server PubKey") {
+                activeServerPubkey = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Session FP") {
+                sessionFingerprint = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Handshake RTT") {
+                let val = line.components(separatedBy: ":").last?
+                    .replacingOccurrences(of: "ms", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if let ms = val.flatMap(Double.init) {
+                    lastHandshakeMs = ms
+                }
+            } else if let regex = drivePattern,
+                      let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                      match.numberOfRanges == 8 {
+                let str: (Int) -> String = { idx in
+                    guard let r = Range(match.range(at: idx), in: line) else { return "" }
+                    return String(line[r])
+                }
+                let id = Int(str(1)) ?? 0
+                let label = str(2).trimmingCharacters(in: .whitespaces)
+                let sizeGiB = Double(str(3)) ?? 0
+                let totalBlocks = UInt64(str(4)) ?? 0
+                let blockSize = Int(str(5)) ?? 4096
+                let writable = str(6) == "RW"
+                let oDirect = str(7) == "true"
+
+                let prev = prevStates[id]
+                let ro = prev?.0 ?? !writable
+                let st = prev?.1 ?? .offline
+                parsedDrives.append(
+                    RemoteDrive(
+                        id: id,
+                        label: label,
+                        sizeGiB: sizeGiB,
+                        totalBlocks: totalBlocks,
+                        blockSize: blockSize,
+                        serverWritable: writable,
+                        oDirect: oDirect,
+                        mountReadOnly: !writable || ro,
+                        status: st
+                    )
+                )
+            }
+        }
+
+        drives = parsedDrives
+        if !drives.contains(where: { $0.id == benchDriveId }), let first = drives.first {
+            benchDriveId = first.id
+        }
+    }
+
+    // MARK: - Live Mount Inspection & Mount/Eject
+
+    func refreshSystemMounts() async {
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            Self.inspectSystemMounts()
+        }.value
+
+        for idx in drives.indices {
+            let drive = drives[idx]
+            if case .mounting = drive.status {
+                continue
+            }
+            let expectedImgName = drive.imageFileName
+            let expectedMp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
+
+            // Check attached disk images first
+            if let attached = snapshot.attachedImages.first(where: {
+                ($0.imagePath as NSString).lastPathComponent == expectedImgName ||
+                $0.imagePath.hasPrefix(expectedMp + "/")
+            }) {
+                let mp = (attached.imagePath as NSString).deletingLastPathComponent
+                if let vol = attached.volumePath, !vol.isEmpty {
+                    drives[idx].status = .mountedVolume(
+                        device: attached.device,
+                        volumePath: vol,
+                        loopbackPath: mp,
+                        readOnly: !attached.writable
+                    )
+                    drives[idx].mountReadOnly = !attached.writable
+                    continue
+                }
+            }
+
+            // Otherwise check raw NFS loopback mounts
+            if let nfsMp = snapshot.nfsMountpoints.first(where: { mp in
+                mp == expectedMp || (mp as NSString).lastPathComponent == drive.sanitizedBaseName
+            }) {
+                let img = (nfsMp as NSString).appendingPathComponent(expectedImgName)
+                drives[idx].status = .loopbackOnly(mountpoint: nfsMp, imgPath: img)
+            } else {
+                if case .error = drives[idx].status {
+                    // keep explicit error until user clears or retries
+                } else {
+                    drives[idx].status = .offline
+                }
+            }
+        }
+    }
+
+    func setReadOnly(driveId: Int, readOnly: Bool) {
+        guard let idx = drives.firstIndex(where: { $0.id == driveId }) else { return }
+        guard !drives[idx].status.isBusyOrMounted else { return }
+        drives[idx].mountReadOnly = !drives[idx].serverWritable || readOnly
+    }
+
+    func mountDrive(_ drive: RemoteDrive) async {
+        guard let idx = drives.firstIndex(where: { $0.id == drive.id }) else { return }
+        guard !drives[idx].status.isBusyOrMounted else { return }
+        guard let mountBin = findBinary("wblk-mount") else {
+            drives[idx].status = .error("wblk-mount binary missing")
+            return
+        }
+
+        let targetAddr = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manualKey = serverPubkeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let readOnly = !drive.serverWritable || drive.mountReadOnly
+        let mp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
+        let imgPath = (mp as NSString).appendingPathComponent(drive.imageFileName)
+
+        drives[idx].status = .mounting
+        log(.info, source: "mount", "Mounting drive #\(drive.id) (\(drive.label)) [\(readOnly ? "RO" : "RW")] at \(mp)...")
+
+        // Ensure NFS loopback mount is up
+        let existingNfs = await Task.detached {
+            Self.inspectSystemMounts().nfsMountpoints.contains(mp)
+        }.value
+
+        if !existingNfs {
+            try? FileManager.default.createDirectory(atPath: mp, withIntermediateDirectories: true)
+
+            var args = [
+                "--server", targetAddr,
+                "--drive-id", String(drive.id),
+                "--window", String(windowBlocks),
+                "--mountpoint", mp,
+            ]
+            if readOnly { args.append("--read-only") }
+            if !manualKey.isEmpty {
+                args.append(contentsOf: ["--server-pubkey", manualKey])
+            } else if tofuEnabled && !knownServers.contains(where: { $0.endpoint == targetAddr }) {
+                args.append("--tofu")
+            }
+
+            let proc = Process()
+            proc.executableURL = mountBin
+            proc.arguments = args
+
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+
+            let driveLabel = drive.label
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+                Task { @MainActor [weak self] in
+                    for line in str.components(separatedBy: .newlines) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                        self?.log(.info, source: driveLabel, line)
+                    }
+                }
+            }
+
+            proc.terminationHandler = { [weak self] p in
+                pipe.fileHandleForReading.readabilityHandler = nil
+                Task { @MainActor [weak self] in
+                    self?.mountProcesses.removeValue(forKey: drive.id)
+                    self?.log(p.terminationStatus == 0 ? .info : .warn, source: driveLabel, "wblk-mount exited (\(p.terminationStatus))")
+                    await self?.refreshSystemMounts()
+                }
+            }
+
+            do {
+                try proc.run()
+                mountProcesses[drive.id] = proc
+            } catch {
+                drives[idx].status = .error("Launch failed: \(error.localizedDescription)")
+                log(.err, source: "mount", "Failed to launch wblk-mount: \(error.localizedDescription)")
+                return
+            }
+
+            // Wait up to 8 seconds for NFS mount to appear
+            var nfsReady = false
+            for _ in 0..<40 {
+                if !proc.isRunning { break }
+                let mounted = await Task.detached {
+                    Self.inspectSystemMounts().nfsMountpoints.contains(mp)
+                }.value
+                if mounted {
+                    nfsReady = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+
+            if !nfsReady {
+                if proc.isRunning { proc.interrupt() }
+                drives[idx].status = .error("Timed out waiting for NFS loopback mount")
+                log(.err, source: "mount", "Timed out waiting for NFS mount at \(mp)")
+                return
+            }
+        }
+
+        // Now attach the raw image into /Volumes via hdiutil
+        var hdiArgs = ["attach", "-imagekey", "diskimage-class=CRawDiskImage"]
+        if readOnly { hdiArgs.append("-readonly") }
+        hdiArgs.append(imgPath)
+
+        log(.info, source: drive.label, "Attaching raw volume via hdiutil...")
+        let attachRes = await Task.detached(priority: .userInitiated) {
+            Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: hdiArgs)
+        }.value
+
+        if attachRes.exitCode != 0 {
+            let errText = attachRes.stderr.isEmpty ? attachRes.stdout : attachRes.stderr
+            log(.warn, source: drive.label, "hdiutil attach note: \(errText.trimmingCharacters(in: .whitespacesAndNewlines)) (raw .img remains available at \(mp))")
+        } else {
+            log(.ok, source: drive.label, "Attached in Finder: \(attachRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        await refreshSystemMounts()
+    }
+
+    func mountAllDrives() async {
+        for drive in drives where !drive.status.isBusyOrMounted {
+            await mountDrive(drive)
+        }
+    }
+
+    func ejectDrive(_ drive: RemoteDrive) async {
+        log(.info, source: drive.label, "Ejecting \(drive.label)...")
+        let expectedMp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
+        let expectedImgName = drive.imageFileName
+
+        let snapshot = await Task.detached {
+            Self.inspectSystemMounts()
+        }.value
+
+        // 1. Detach any hdiutil disk backed by this drive's loopback image
+        for att in snapshot.attachedImages where
+            (att.imagePath as NSString).lastPathComponent == expectedImgName ||
+            att.imagePath.hasPrefix(expectedMp + "/")
+        {
+            let res = await Task.detached {
+                var r = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", att.device])
+                if r.exitCode != 0 {
+                    r = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", "-force", att.device])
+                }
+                return r
+            }.value
+            if res.exitCode == 0 {
+                log(.ok, source: drive.label, "Detached \(att.device)")
+            } else {
+                log(.warn, source: drive.label, "Detach \(att.device): \(res.stderr)")
+            }
+        }
+
+        // 2. Stop managed process or unmount external NFS mount
+        if let proc = mountProcesses[drive.id], proc.isRunning {
+            proc.interrupt()
+            for _ in 0..<25 {
+                if !proc.isRunning { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            if proc.isRunning { proc.terminate() }
+        } else if snapshot.nfsMountpoints.contains(expectedMp) {
+            _ = await Task.detached {
+                Self.runSimpleCommand(executable: URL(fileURLWithPath: "/sbin/umount"), arguments: [expectedMp])
+            }.value
+        }
+
+        await refreshSystemMounts()
+    }
+
+    func ejectAllDrives() async {
+        for drive in drives where drive.status.isBusyOrMounted {
+            await ejectDrive(drive)
+        }
+
+        // Also stop external `--all-drives` daemon if running via /tmp/wblk-mount-all.pid
+        let pidPath = "/tmp/wblk-mount-all.pid"
+        if let pidStr = try? String(contentsOfFile: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let pid = Int32(pidStr), pid > 0 {
+            kill(pid, SIGINT)
+            try? FileManager.default.removeItem(atPath: pidPath)
+            log(.info, source: "mount", "Sent SIGINT to external wblk-mount daemon (PID \(pid))")
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+
+        await refreshSystemMounts()
+    }
+
+    func cleanupManagedMountsSync() {
+        let snapshot = Self.inspectSystemMounts()
+        for (driveId, proc) in mountProcesses {
+            if let drive = drives.first(where: { $0.id == driveId }) {
+                let mp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
+                for att in snapshot.attachedImages where att.imagePath.hasPrefix(mp + "/") {
+                    _ = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", "-force", att.device])
+                }
+            }
+            if proc.isRunning {
+                proc.interrupt()
+                proc.waitUntilExit()
+            }
+        }
+        mountProcesses.removeAll()
+    }
+
+    // MARK: - Benchmark Runner
+
+    func runBenchmark() {
+        guard !isBenchmarking else { return }
+        guard let benchBin = findBinary("wblk-bench") else {
+            log(.err, source: "bench", "Could not locate wblk-bench binary.")
+            return
+        }
+
+        benchResults.removeAll()
+        isBenchmarking = true
+
+        let targetAddr = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manualKey = serverPubkeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var args = [
+            "--server", targetAddr,
+            "--drive-id", String(benchDriveId),
+            "--window", String(benchWindow),
+            "--size-mb", String(benchSizeMB),
+            "--rand-4k-ops", "200",
+            "--rand-1m-ops", "8",
+        ]
+        if benchReadOnly { args.append("--read-only") }
+        if benchPrefetch { args.append("--prefetch") }
+        if !manualKey.isEmpty {
+            args.append(contentsOf: ["--server-pubkey", manualKey])
+        } else if tofuEnabled && !knownServers.contains(where: { $0.endpoint == targetAddr }) {
+            args.append("--tofu")
+        }
+
+        log(.info, source: "bench", "Starting benchmark on drive #\(benchDriveId) (window=\(benchWindow), size=\(benchSizeMB) MiB, prefetch=\(benchPrefetch))")
+
+        let proc = Process()
+        proc.executableURL = benchBin
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        benchmarkProcess = proc
+
+        var lineBuffer = ""
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                lineBuffer += chunk
+                while let nl = lineBuffer.firstIndex(of: "\n") {
+                    let line = String(lineBuffer[..<nl])
+                    lineBuffer = String(lineBuffer[lineBuffer.index(after: nl)...])
+                    self.handleBenchmarkLine(line)
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            Task { @MainActor [weak self] in
+                self?.isBenchmarking = false
+                self?.benchmarkProcess = nil
+                self?.log(p.terminationStatus == 0 ? .ok : .err, source: "bench", "Benchmark finished (exit \(p.terminationStatus))")
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            isBenchmarking = false
+            benchmarkProcess = nil
+            log(.err, source: "bench", "Failed to run wblk-bench: \(error.localizedDescription)")
+        }
+    }
+
+    func stopBenchmark() {
+        benchmarkProcess?.interrupt()
+    }
+
+    private func handleBenchmarkLine(_ rawLine: String) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        log(.info, source: "bench", trimmed)
+
+        // Parse row: "Seq 1 MB Read | 16.69 MB/s | 16.7 ops/s | avg= 59.93 p50= 60.55 p95= 65.71 p99= 67.08 ms | nacks=7 retx=0 loss= 0.06%"
+        let pattern = #"^(.+?)\s*\|\s*([0-9.]+)\s+MB/s\s*\|\s*([0-9.]+)\s+ops/s\s*\|\s*avg=\s*([0-9.]+)\s+p50=\s*([0-9.]+)\s+p95=\s*([0-9.]+)\s+p99=\s*([0-9.]+)\s+ms\s*\|\s*nacks=\s*(\d+)\s+retx=\s*(\d+)\s+loss=\s*([0-9.]+)%"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              m.numberOfRanges == 11
+        else { return }
+
+        let s: (Int) -> String = { idx in
+            guard let r = Range(m.range(at: idx), in: trimmed) else { return "" }
+            return String(trimmed[r]).trimmingCharacters(in: .whitespaces)
+        }
+
+        let phase = BenchPhaseResult(
+            name: s(1),
+            mbPerSec: Double(s(2)) ?? 0,
+            opsPerSec: Double(s(3)) ?? 0,
+            avgMs: Double(s(4)) ?? 0,
+            p50Ms: Double(s(5)) ?? 0,
+            p95Ms: Double(s(6)) ?? 0,
+            p99Ms: Double(s(7)) ?? 0,
+            nacks: Int(s(8)) ?? 0,
+            retx: Int(s(9)) ?? 0,
+            lossPct: Double(s(10)) ?? 0
+        )
+        benchResults.append(phase)
+    }
+
+    // MARK: - Subprocess & Mount Inspection Helpers
+
+    private struct CommandOutput {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    private struct AttachedImage {
+        let imagePath: String
+        let writable: Bool
+        let device: String
+        let volumePath: String?
+    }
+
+    private struct SystemMountSnapshot {
+        let nfsMountpoints: [String]
+        let attachedImages: [AttachedImage]
+    }
+
+    nonisolated private static func runSimpleCommand(executable: URL, arguments: [String]) -> CommandOutput {
+        let proc = Process()
+        proc.executableURL = executable
+        proc.arguments = arguments
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return CommandOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        return CommandOutput(
+            exitCode: proc.terminationStatus,
+            stdout: String(data: outData, encoding: .utf8) ?? "",
+            stderr: String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+
+    nonisolated private static func inspectSystemMounts() -> SystemMountSnapshot {
+        let mountOut = runSimpleCommand(executable: URL(fileURLWithPath: "/sbin/mount"), arguments: [])
+        var nfsMountpoints: [String] = []
+        for line in mountOut.stdout.components(separatedBy: .newlines) {
+            // Format: "127.0.0.1:/ on /Users/spooky/mnt/wblk/Sage Cradle 2 (nfs, ...)"
+            guard line.hasPrefix("127.0.0.1:/ on "),
+                  let parenIdx = line.range(of: " (nfs", options: .backwards)
+            else { continue }
+            let startIdx = line.index(line.startIndex, offsetBy: "127.0.0.1:/ on ".count)
+            if startIdx < parenIdx.lowerBound {
+                nfsMountpoints.append(String(line[startIdx..<parenIdx.lowerBound]))
+            }
+        }
+
+        var attachedImages: [AttachedImage] = []
+        let hdiOut = runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["info", "-plist"])
+        if hdiOut.exitCode == 0,
+           let plistData = hdiOut.stdout.data(using: .utf8),
+           let root = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+           let images = root["images"] as? [[String: Any]] {
+            for img in images {
+                guard let imagePath = img["image-path"] as? String else { continue }
+                let writable = (img["writeable"] as? Bool) ?? false
+                let entities = (img["system-entities"] as? [[String: Any]]) ?? []
+                let dev = entities.compactMap { $0["dev-entry"] as? String }.first ?? ""
+                let vol = entities.compactMap { $0["mount-point"] as? String }.first
+                if !dev.isEmpty {
+                    attachedImages.append(
+                        AttachedImage(imagePath: imagePath, writable: writable, device: dev, volumePath: vol)
+                    )
+                }
+            }
+        }
+
+        return SystemMountSnapshot(nfsMountpoints: nfsMountpoints, attachedImages: attachedImages)
+    }
+}

@@ -96,3 +96,18 @@ If you have `macFUSE` kernel/FSKit extensions enabled and want to use `--backend
 cargo build --release --features fuse
 ./target/release/wblk-mount --backend fuse --server 192.168.100.118:9876 --drive-id 0 --mountpoint ~/mnt/wblk
 ```
+
+---
+
+## Native macOS GUI (`gui-macos`)
+
+A native SwiftUI application (`Wireless Block Bridge.app`) implementing [`../design-system/DESIGN_PATTERNS.md`](../design-system/DESIGN_PATTERNS.md) and [`../design-system/tokens.json`](../design-system/tokens.json):
+
+```bash
+cd client-macos/gui-macos
+./scripts/make_app_bundle.sh
+open "dist/Wireless Block Bridge.app"
+
+# When ready to package a distributable .dmg:
+./scripts/make_dmg.sh
+```
