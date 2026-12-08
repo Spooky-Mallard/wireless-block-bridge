@@ -14,8 +14,9 @@ use crate::known_servers::{KnownServers, PinDecision};
 use crate::net::WblkUdpSocket;
 use crate::protocol::{
     chunk_range, decode_write_ack, encode_read_req, AlignedBlock, HandshakeBody, MsgType,
-    NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE, CAP_READ_ONLY, CHUNKS_PER_BLOCK,
-    DEFAULT_WINDOW_BLOCKS, FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
+    NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_FILE_MODE, CAP_O_DIRECT_ACTIVE, CAP_READ_ONLY,
+    CHUNKS_PER_BLOCK, DEFAULT_WINDOW_BLOCKS, FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH, MAX_UDP_PAYLOAD,
+    MAX_WINDOW_BLOCKS,
 };
 use crate::storage::{BlockStore, ClientError, ClientStats, DriveInfo};
 use crate::window::{ChunkInsertResult, ReadWindow};
@@ -58,22 +59,22 @@ impl ClientConfig {
     }
 }
 
-struct ClientInner {
-    socket: WblkUdpSocket,
-    config: ClientConfig,
-    session: SessionCrypto,
+pub(crate) struct ClientInner {
+    pub(crate) socket: WblkUdpSocket,
+    pub(crate) config: ClientConfig,
+    pub(crate) session: SessionCrypto,
     pinned_pubkey: [u8; 32],
-    drive_info: DriveInfo,
-    next_seq_id: u32,
+    pub(crate) drive_info: DriveInfo,
+    pub(crate) next_seq_id: u32,
     read_window: ReadWindow,
-    rx_buf: [u8; 2048],
-    tx_buf: [u8; MAX_UDP_PAYLOAD],
-    srtt: Duration,
-    stats: ClientStats,
+    pub(crate) rx_buf: [u8; 2048],
+    pub(crate) tx_buf: [u8; MAX_UDP_PAYLOAD],
+    pub(crate) srtt: Duration,
+    pub(crate) stats: ClientStats,
 }
 
 pub struct WblkClient {
-    inner: Mutex<ClientInner>,
+    pub(crate) inner: Mutex<ClientInner>,
     info_snapshot: DriveInfo,
 }
 
@@ -224,7 +225,7 @@ impl BlockStore for WblkClient {
 }
 
 impl ClientInner {
-    fn rekey(&mut self) -> Result<(), ClientError> {
+    pub(crate) fn rekey(&mut self) -> Result<(), ClientError> {
         let (session, body, verified_pk, hs_rtt) = perform_handshake(
             &self.socket,
             self.drive_info.drive_id,
@@ -244,7 +245,7 @@ impl ClientInner {
         Ok(())
     }
 
-    fn maybe_proactive_rekey(&mut self) -> Result<(), ClientError> {
+    pub(crate) fn maybe_proactive_rekey(&mut self) -> Result<(), ClientError> {
         if self.session.needs_rekey(self.config.rekey_threshold) {
             self.rekey()?;
         }
@@ -699,6 +700,7 @@ fn build_drive_info(
         total_blocks: body.total_blocks,
         read_only: config.force_read_only || (body.capabilities & CAP_READ_ONLY) != 0,
         o_direct: (body.capabilities & CAP_O_DIRECT_ACTIVE) != 0,
+        file_mode: (body.capabilities & CAP_FILE_MODE) != 0,
         capabilities: body.capabilities,
         catalog: body.drives.clone(),
         session_fingerprint: session.fingerprint_hex(),

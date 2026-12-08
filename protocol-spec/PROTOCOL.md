@@ -60,17 +60,24 @@ Every datagram starts with a fixed **24-byte Little-Endian header**. For post-ha
   - `0x05` — `WRITE_ACK` (Server → Client)
   - `0x06` — `HANDSHAKE_INIT` (Client → Server)
   - `0x07` — `HANDSHAKE_RESP` (Server → Client)
+  - `0x08` — `FILE_REQ` (Client → Server, encrypted file-share operation)
+  - `0x09` — `FILE_RESP` (Server → Client, encrypted file-share response)
 - **`flags` (`u8`)**:
-  - `0x01` — `END_OF_BLOCK`: MUST be set when `chunk_idx == 2` in `DATA_CHUNK` and `WRITE_CHUNK`.
-  - `0x02` — `SYNC_FLUSH`: Optional on `WRITE_CHUNK` (`chunk_idx == 2`); asks server to issue `fdatasync()` after writing the block.
+  - For `DATA_CHUNK` / `WRITE_CHUNK`:
+    - `0x01` — `END_OF_BLOCK`: MUST be set when `chunk_idx == 2`.
+    - `0x02` — `SYNC_FLUSH`: Optional on `WRITE_CHUNK` (`chunk_idx == 2`); asks server to issue `fdatasync()` after writing the block.
+  - For `FILE_REQ` / `FILE_RESP`:
+    - `0x01` — `FILE_FLAG_LAST`: Last `FILE_RESP` chunk in a `ReadData` batch.
+    - `0x02` — `FILE_FLAG_ACK_REQ`: Requests `WriteData` bitmap acknowledgement on the final/periodic `FILE_REQ` chunk.
 - **`chunk_idx` (`u16`)**:
   - `DATA_CHUNK` / `WRITE_CHUNK`: `0`, `1`, or `2`.
   - `NACK_BITMAP`: `block_count` (`1..=128`).
+  - `FILE_REQ` (`WriteData`) / `FILE_RESP` (`ReadData`): chunk index within batch (`0..64`).
   - `HANDSHAKE_INIT`: requested `drive_id` (`0..16`, default `0`).
   - `HANDSHAKE_RESP`: active `drive_id` bound to this session.
   - Other message types: `0`.
-- **`seq_id` (`u32`)**: Monotonic per-block sequence ID (wrapping `u32`). On `NACK_BITMAP`, holds `base_seq_id`.
-- **`lba` (`u32`)**: 4,096-byte Logical Block Address (`0 .. total_blocks - 1`; supports up to 16 TiB per exported drive/partition).
+- **`seq_id` (`u32`)**: Monotonic per-block sequence ID (or per-request ID for `FILE_REQ`/`FILE_RESP`). On `NACK_BITMAP`, holds `base_seq_id`.
+- **`lba` (`u32`)**: 4,096-byte Logical Block Address (`0 .. total_blocks - 1`; or `handle_id` for file-handle operations).
 - **`pkt_counter` (`u64`)**: Strict monotonic per-direction packet counter.
   - `0` is **strictly reserved** for `HANDSHAKE_INIT` (`0x06`) and `HANDSHAKE_RESP` (`0x07` body encryption).
   - Post-handshake frames (`0x01`–`0x05`) MUST start at `1` and strictly increase (`1, 2, 3, ...`) for every encrypted packet transmitted (including NACK retransmissions).
@@ -137,21 +144,21 @@ Upon receiving `HANDSHAKE_INIT`:
 | `8` | `8` | `total_blocks` | Total 4KB blocks of the selected `active_drive_id` |
 | `16` | `2` | `chunks_per_block` | `3` |
 | `18` | `2` | `max_chunk_payload` | `1368` |
-| `20` | `4` | `capabilities` | Bit `0x01`: `READ_ONLY`; Bit `0x02`: `O_DIRECT_ACTIVE`; Bit `0x04`: `MULTI_DRIVE_CATALOG` |
+| `20` | `4` | `capabilities` | Bit `0x01`: `READ_ONLY`; Bit `0x02`: `O_DIRECT_ACTIVE`; Bit `0x04`: `MULTI_DRIVE_CATALOG`; Bit `0x08`: `FILE_MODE` |
 | `24` | `2` | `drive_count` | Number of `DriveCatalogEntry` items (`1..=16`) |
 | `26` | `2` | `active_drive_id` | Active drive index for this session |
 | `28..` | `48 * drive_count` | `drives[]` | Catalog of all exported drives/partitions |
 
 Each `DriveCatalogEntry` (`48` bytes):
 - `0..2`   `drive_id`: `u16`
-- `2..4`   `flags`: `u16` (`0x01 = READ_ONLY`, `0x02 = O_DIRECT_ACTIVE`)
+- `2..4`   `flags`: `u16` (`0x01 = READ_ONLY`, `0x02 = O_DIRECT_ACTIVE`, `0x04 = FILE_MODE`)
 - `4..8`   `block_size`: `u32` (`4096`)
 - `8..16`  `total_blocks`: `u64`
 - `16`     `label_len`: `u8` (`0..=31`)
 - `17..48` `label`: `[u8; 31]` (UTF-8 partition/volume label, zero-padded, e.g. `"Sage's Cradle"`, `"Sage Cradle 2"`)
 
 ### 3.3 Per-Packet AES-256-GCM Framing & Nonce Construction
-For every frame with `msg_type` in `0x01..=0x05`:
+For every frame with `msg_type` in `0x01..=0x05` or `0x08..=0x09`:
 ```text
 nonce (12 bytes) = nonce_prefix (4 bytes) || pkt_counter.to_le_bytes() (8 bytes)
 ```
@@ -214,3 +221,28 @@ Plaintext payload (4 bytes):
   - `0x02` — `IO_ERROR`
   - `0x03` — `READ_ONLY`
 - `1..4` `reserved`: `[u8; 3]` (`[0, 0, 0]`)
+
+---
+
+## 5. Server-Side File Share Operations (`0x08` `FILE_REQ` / `0x09` `FILE_RESP`)
+
+When a target is exported with `CAP_FILE_MODE` (`0x08`) / `DRIVE_FLAG_FILE_MODE` (`0x04`), the Linux host mounts the underlying filesystem (such as `ntfs3`) in its own kernel VFS and serves concurrent, safe read/write file operations over the same AES-256-GCM + anti-replay UDP session (`FILE_DATA_CHUNK_SIZE = 1344` bytes, `FILE_MAX_BATCH_CHUNKS = 64`).
+
+### `FileOp` (`u8` plaintext byte `0`)
+| Code | Name | Request Plaintext | Response Plaintext (`[op, status, ...]`) |
+|---|---|---|---|
+| `0x01` | `Stat` | `[path_len:u16][path]` | `[FileMeta(36)]` |
+| `0x02` | `ListDir` | `[cursor:u32][path_len:u16][path]` | `[eof:u8][next_cursor:u32][count:u16][([FileMeta(36)][name_len:u16][name])*]` |
+| `0x03` | `Open` | `[open_flags:u16][path_len:u16][path]` | `[handle_id:u32][FileMeta(36)]` |
+| `0x04` | `Close` | *(empty; `hdr.lba = handle_id`)* | *(no extra payload)* |
+| `0x05` | `ReadData` | `[offset:u64][len:u32][chunk_mask:u64]` (`hdr.lba = handle_id`) | Burst of `FileResp` (`hdr.chunk_idx = c`, `FILE_FLAG_LAST` on last): `[total_bytes_in_batch:u32][chunk_bytes]` |
+| `0x06` | `WriteData` | Burst of `FileReq` (`hdr.lba = handle_id`, `hdr.chunk_idx = c`, `FILE_FLAG_ACK_REQ` on final): `[offset:u64][chunk_bytes]` | `[received_mask:u64][new_file_size:u64]` |
+| `0x07` | `Fsync` | *(empty; `hdr.lba = handle_id`)* | `[FileMeta(36)]` |
+| `0x08` | `Truncate` | `[new_size:u64][path_len:u16][path]` (uses `hdr.lba` handle if `!= 0`) | `[FileMeta(36)]` |
+| `0x09` | `Mkdir` | `[path_len:u16][path]` | `[FileMeta(36)]` |
+| `0x0A` | `Delete` | `[recursive:u8][path_len:u16][path]` | *(no extra payload)* |
+| `0x0B` | `Rename` | `[old_len:u16][old_path][new_len:u16][new_path]` | `[FileMeta(36)]` |
+| `0x0C` | `StatFs` | *(empty)* | `[total_bytes:u64][free_bytes:u64][avail_bytes:u64]` |
+
+- **`FileMeta` (36 bytes LE)**: `file_id: u64`, `size: u64`, `modified_ms: i64`, `created_ms: i64`, `mode_flags: u32` (`bit 0 = is_dir`, `bit 1 = writable`).
+- **`FileStatus` (`u8`)**: `0=Ok`, `1=NotFound`, `2=AlreadyExists`, `3=PermissionDenied`, `4=ReadOnly`, `5=NotDir`, `6=IsDir`, `7=NotEmpty`, `8=InvalidHandle`, `9=InvalidPath`, `10=NoSpace`, `11=IoError`.

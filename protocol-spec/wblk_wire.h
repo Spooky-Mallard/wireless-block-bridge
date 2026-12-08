@@ -42,15 +42,25 @@ extern "C" {
 #define WBLK_MSG_WRITE_ACK          0x05u
 #define WBLK_MSG_HANDSHAKE_INIT     0x06u
 #define WBLK_MSG_HANDSHAKE_RESP     0x07u
+#define WBLK_MSG_FILE_REQ           0x08u
+#define WBLK_MSG_FILE_RESP          0x09u
+
+/* File mode framing */
+#define WBLK_FILE_DATA_CHUNK_SIZE   1344u
+#define WBLK_FILE_MAX_BATCH_CHUNKS  64u
 
 /* Header flags */
 #define WBLK_FLAG_END_OF_BLOCK      0x01u
 #define WBLK_FLAG_SYNC_FLUSH        0x02u
+#define WBLK_FILE_FLAG_LAST         0x01u
+#define WBLK_FILE_FLAG_ACK_REQ      0x02u
 
 /* Capability flags (HandshakeBody.capabilities / DriveCatalogEntry.flags) */
 #define WBLK_CAP_READ_ONLY          0x0001u
 #define WBLK_CAP_O_DIRECT_ACTIVE    0x0002u
 #define WBLK_CAP_MULTI_DRIVE        0x0004u
+#define WBLK_CAP_FILE_MODE          0x0008u
+#define WBLK_DRIVE_FLAG_FILE_MODE   0x0004u
 
 /* WriteAck status codes */
 #define WBLK_ACK_OK                 0x00u

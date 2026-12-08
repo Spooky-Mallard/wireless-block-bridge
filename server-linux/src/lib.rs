@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod file_share;
 pub mod metrics;
 pub mod net;
 pub mod pacer;

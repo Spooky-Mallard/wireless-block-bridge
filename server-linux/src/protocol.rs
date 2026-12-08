@@ -38,9 +38,25 @@ pub const FLAG_SYNC_FLUSH: u8 = 0x02;
 pub const CAP_READ_ONLY: u32 = 0x0001;
 pub const CAP_O_DIRECT_ACTIVE: u32 = 0x0002;
 pub const CAP_MULTI_DRIVE_CATALOG: u32 = 0x0004;
+pub const CAP_FILE_MODE: u32 = 0x0008;
 
 pub const DRIVE_FLAG_READ_ONLY: u16 = 0x0001;
 pub const DRIVE_FLAG_O_DIRECT: u16 = 0x0002;
+pub const DRIVE_FLAG_FILE_MODE: u16 = 0x0004;
+
+pub const FILE_FLAG_LAST: u8 = 0x01;
+pub const FILE_FLAG_ACK_REQ: u8 = 0x02;
+pub const FILE_DATA_CHUNK_SIZE: usize = 1344;
+pub const FILE_MAX_BATCH_CHUNKS: usize = 64;
+pub const FILE_META_SIZE: usize = 36;
+
+pub const FILE_OPEN_READ: u16 = 0x01;
+pub const FILE_OPEN_WRITE: u16 = 0x02;
+pub const FILE_OPEN_CREATE: u16 = 0x04;
+pub const FILE_OPEN_TRUNCATE: u16 = 0x08;
+
+pub const FILE_MODE_BIT_DIR: u32 = 0x01;
+pub const FILE_MODE_BIT_WRITABLE: u32 = 0x02;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +68,8 @@ pub enum MsgType {
     WriteAck = 0x05,
     HandshakeInit = 0x06,
     HandshakeResp = 0x07,
+    FileReq = 0x08,
+    FileResp = 0x09,
 }
 
 impl MsgType {
@@ -64,9 +82,151 @@ impl MsgType {
             0x05 => Some(Self::WriteAck),
             0x06 => Some(Self::HandshakeInit),
             0x07 => Some(Self::HandshakeResp),
+            0x08 => Some(Self::FileReq),
+            0x09 => Some(Self::FileResp),
             _ => None,
         }
     }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOp {
+    Stat = 0x01,
+    ListDir = 0x02,
+    Open = 0x03,
+    Close = 0x04,
+    ReadData = 0x05,
+    WriteData = 0x06,
+    Fsync = 0x07,
+    Truncate = 0x08,
+    Mkdir = 0x09,
+    Delete = 0x0A,
+    Rename = 0x0B,
+    StatFs = 0x0C,
+}
+
+impl FileOp {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::Stat),
+            0x02 => Some(Self::ListDir),
+            0x03 => Some(Self::Open),
+            0x04 => Some(Self::Close),
+            0x05 => Some(Self::ReadData),
+            0x06 => Some(Self::WriteData),
+            0x07 => Some(Self::Fsync),
+            0x08 => Some(Self::Truncate),
+            0x09 => Some(Self::Mkdir),
+            0x0A => Some(Self::Delete),
+            0x0B => Some(Self::Rename),
+            0x0C => Some(Self::StatFs),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Ok = 0,
+    NotFound = 1,
+    AlreadyExists = 2,
+    PermissionDenied = 3,
+    ReadOnly = 4,
+    NotDir = 5,
+    IsDir = 6,
+    NotEmpty = 7,
+    InvalidHandle = 8,
+    InvalidPath = 9,
+    NoSpace = 10,
+    IoError = 11,
+}
+
+impl FileStatus {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ok),
+            1 => Some(Self::NotFound),
+            2 => Some(Self::AlreadyExists),
+            3 => Some(Self::PermissionDenied),
+            4 => Some(Self::ReadOnly),
+            5 => Some(Self::NotDir),
+            6 => Some(Self::IsDir),
+            7 => Some(Self::NotEmpty),
+            8 => Some(Self::InvalidHandle),
+            9 => Some(Self::InvalidPath),
+            10 => Some(Self::NoSpace),
+            11 => Some(Self::IoError),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub file_id: u64,
+    pub size: u64,
+    pub modified_ms: i64,
+    pub created_ms: i64,
+    pub mode_flags: u32,
+}
+
+impl FileMeta {
+    pub fn is_dir(&self) -> bool {
+        (self.mode_flags & FILE_MODE_BIT_DIR) != 0
+    }
+
+    pub fn is_writable(&self) -> bool {
+        (self.mode_flags & FILE_MODE_BIT_WRITABLE) != 0
+    }
+
+    pub fn encode(&self, out: &mut [u8]) {
+        debug_assert!(out.len() >= FILE_META_SIZE);
+        out[0..8].copy_from_slice(&self.file_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.modified_ms.to_le_bytes());
+        out[24..32].copy_from_slice(&self.created_ms.to_le_bytes());
+        out[32..36].copy_from_slice(&self.mode_flags.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < FILE_META_SIZE {
+            return Err(ProtocolError::TooShort {
+                expected: FILE_META_SIZE,
+                actual: buf.len(),
+            });
+        }
+        Ok(Self {
+            file_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            size: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            modified_ms: i64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            created_ms: i64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            mode_flags: u32::from_le_bytes(buf[32..36].try_into().unwrap()),
+        })
+    }
+}
+
+pub fn decode_len_prefixed_str(buf: &[u8]) -> Option<(&str, &[u8])> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    if buf.len() < 2 + len {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[2..2 + len]).ok()?;
+    Some((s, &buf[2 + len..]))
+}
+
+pub fn encode_len_prefixed_str(out: &mut Vec<u8>, s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() > u16::MAX as usize {
+        return false;
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
+    true
 }
 
 #[repr(u8)]

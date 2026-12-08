@@ -1,5 +1,6 @@
 pub mod client;
 pub mod crypto;
+pub mod file_client;
 pub mod known_servers;
 pub mod net;
 pub mod ntfs_fs;

@@ -281,7 +281,11 @@ class WblkViewModel(app: Application) : AndroidViewModel(app) {
         val rootUri = DocumentsContract.buildRootUri(WblkDocumentsProvider.AUTHORITY, "drive-$driveId")
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(rootUri, DocumentsContract.Root.MIME_TYPE_ITEM)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
         }
         try {
             app.startActivity(viewIntent)

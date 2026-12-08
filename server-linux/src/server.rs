@@ -9,19 +9,20 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use crate::crypto::{server_process_handshake, IdentityKey, OpenError, SessionCrypto};
+use crate::file_share::{handle_file_req, FileShare, SessionFileState};
 use crate::metrics::{MetricsSnapshot, ServerMetrics};
 use crate::net::{RecvBatch, SendBatch, UdpBatchSocket};
 use crate::pacer::TokenBucketPacer;
 use crate::protocol::{
     chunk_range, decode_read_req, encode_write_ack, DriveCatalogEntry, HandshakeBody, Header,
-    MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_MULTI_DRIVE_CATALOG, CAP_O_DIRECT_ACTIVE,
-    CAP_READ_ONLY, CHUNKS_PER_BLOCK, CHUNK0_SIZE, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
-    FLAG_END_OF_BLOCK, HANDSHAKE_INIT_SIZE, MAX_DRIVES, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
-    PROTOCOL_VERSION,
+    MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_FILE_MODE, CAP_MULTI_DRIVE_CATALOG,
+    CAP_O_DIRECT_ACTIVE, CAP_READ_ONLY, CHUNKS_PER_BLOCK, CHUNK0_SIZE, DRIVE_FLAG_FILE_MODE,
+    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, FLAG_END_OF_BLOCK, HANDSHAKE_INIT_SIZE, MAX_DRIVES,
+    MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS, PROTOCOL_VERSION,
 };
 use crate::ring::{TxRingBuffer, WriteChunkOutcome, WriteReassembler};
 use crate::storage::{
-    load_disk_labels, resolve_drive_label, AlignedBlock, BlockDevice, ExportedDrive,
+    load_disk_labels, resolve_drive_label, AlignedBlock, BlockDevice,
 };
 
 const MAX_SESSIONS: usize = 16;
@@ -38,6 +39,69 @@ pub enum TargetSpec {
         size_mb: u64,
         label: Option<String>,
     },
+    Share {
+        path: PathBuf,
+        label: Option<String>,
+    },
+}
+
+enum DriveBackend {
+    Block(BlockDevice),
+    Share(FileShare),
+}
+
+struct ServerDrive {
+    drive_id: u16,
+    label: String,
+    backend: DriveBackend,
+}
+
+impl ServerDrive {
+    fn total_blocks(&self) -> u64 {
+        match &self.backend {
+            DriveBackend::Block(d) => d.total_blocks(),
+            DriveBackend::Share(s) => s.total_blocks(),
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        match &self.backend {
+            DriveBackend::Block(d) => d.total_bytes(),
+            DriveBackend::Share(s) => s.total_bytes(),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        match &self.backend {
+            DriveBackend::Block(d) => d.is_read_only(),
+            DriveBackend::Share(s) => s.is_read_only(),
+        }
+    }
+
+    fn is_o_direct(&self) -> bool {
+        match &self.backend {
+            DriveBackend::Block(d) => d.is_o_direct(),
+            DriveBackend::Share(_) => false,
+        }
+    }
+
+    fn is_file_mode(&self) -> bool {
+        matches!(self.backend, DriveBackend::Share(_))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        match &self.backend {
+            DriveBackend::Block(d) => d.path(),
+            DriveBackend::Share(s) => s.path(),
+        }
+    }
+
+    fn block_dev(&self) -> Option<&BlockDevice> {
+        match &self.backend {
+            DriveBackend::Block(d) => Some(d),
+            DriveBackend::Share(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +122,7 @@ struct ClientSession {
     crypto: SessionCrypto,
     tx_ring: TxRingBuffer,
     write_reassembler: WriteReassembler,
+    file_state: SessionFileState,
     last_seen: Instant,
 }
 
@@ -83,9 +148,9 @@ pub fn run_server(
         .map_err(|e| format!("failed to load identity key: {e}"))?;
 
     let labels = load_disk_labels();
-    let mut drives: Vec<ExportedDrive> = Vec::with_capacity(config.targets.len());
+    let mut drives: Vec<ServerDrive> = Vec::with_capacity(config.targets.len());
     for (idx, spec) in config.targets.iter().enumerate() {
-        let (device, label) = match spec {
+        let (backend, label) = match spec {
             TargetSpec::Device { path, label } => {
                 let dev = BlockDevice::open_device(
                     path,
@@ -97,7 +162,7 @@ pub fn run_server(
                 let resolved = label
                     .clone()
                     .unwrap_or_else(|| resolve_drive_label(path, &labels));
-                (dev, resolved)
+                (DriveBackend::Block(dev), resolved)
             }
             TargetSpec::TestImage {
                 path,
@@ -117,13 +182,26 @@ pub fn run_server(
                         .unwrap_or("test-image")
                         .to_string()
                 });
-                (dev, resolved)
+                (DriveBackend::Block(dev), resolved)
+            }
+            TargetSpec::Share { path, label } => {
+                let share = FileShare::open(path, config.read_only)?;
+                let resolved = label.clone().unwrap_or_else(|| {
+                    share
+                        .path()
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("share")
+                        .to_string()
+                });
+                (DriveBackend::Share(share), resolved)
             }
         };
-        drives.push(ExportedDrive {
+        drives.push(ServerDrive {
             drive_id: idx as u16,
             label,
-            device,
+            backend,
         });
     }
 
@@ -144,17 +222,20 @@ pub fn run_server(
         .iter()
         .map(|d| {
             let mut flags = 0u16;
-            if d.device.is_read_only() {
+            if d.is_read_only() {
                 flags |= DRIVE_FLAG_READ_ONLY;
             }
-            if d.device.is_o_direct() {
+            if d.is_o_direct() {
                 flags |= DRIVE_FLAG_O_DIRECT;
+            }
+            if d.is_file_mode() {
+                flags |= DRIVE_FLAG_FILE_MODE;
             }
             DriveCatalogEntry {
                 drive_id: d.drive_id,
                 flags,
                 block_size: BLOCK_SIZE as u32,
-                total_blocks: d.device.total_blocks(),
+                total_blocks: d.total_blocks(),
                 label: d.label.clone(),
             }
         })
@@ -198,18 +279,21 @@ pub fn run_server(
                 };
                 let active_drive = &drives[active_id];
                 let mut caps = CAP_MULTI_DRIVE_CATALOG;
-                if active_drive.device.is_read_only() {
+                if active_drive.is_read_only() {
                     caps |= CAP_READ_ONLY;
                 }
-                if active_drive.device.is_o_direct() {
+                if active_drive.is_o_direct() {
                     caps |= CAP_O_DIRECT_ACTIVE;
+                }
+                if active_drive.is_file_mode() {
+                    caps |= CAP_FILE_MODE;
                 }
 
                 let body = HandshakeBody {
                     protocol_version: PROTOCOL_VERSION,
                     max_window_blocks: MAX_WINDOW_BLOCKS as u16,
                     block_size: BLOCK_SIZE as u32,
-                    total_blocks: active_drive.device.total_blocks(),
+                    total_blocks: active_drive.total_blocks(),
                     chunks_per_block: CHUNKS_PER_BLOCK as u16,
                     max_chunk_payload: CHUNK0_SIZE as u16,
                     capabilities: caps,
@@ -227,6 +311,7 @@ pub fn run_server(
                             existing.last_seen = now;
                             existing.tx_ring.clear();
                             existing.write_reassembler.clear();
+                            existing.file_state.clear();
                         } else {
                             if sessions.len() >= MAX_SESSIONS {
                                 if let Some(oldest_addr) = sessions
@@ -244,6 +329,7 @@ pub fn run_server(
                                     crypto,
                                     tx_ring: TxRingBuffer::new(),
                                     write_reassembler: WriteReassembler::new(),
+                                    file_state: SessionFileState::new(),
                                     last_seen: now,
                                 },
                             );
@@ -347,8 +433,25 @@ pub fn run_server(
                         &mut metrics.total,
                     );
                 }
+                MsgType::FileReq => {
+                    if let DriveBackend::Share(ref share) = drive.backend {
+                        handle_file_req(
+                            &sock,
+                            &mut send_batch,
+                            &mut pacer,
+                            peer,
+                            &mut sess.crypto,
+                            &mut sess.file_state,
+                            share,
+                            &dec_hdr,
+                            plaintext,
+                            &mut metrics.total,
+                        );
+                    }
+                }
                 MsgType::DataChunk
                 | MsgType::WriteAck
+                | MsgType::FileResp
                 | MsgType::HandshakeInit
                 | MsgType::HandshakeResp => {}
             }
@@ -426,13 +529,16 @@ fn handle_read_req(
     pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
-    drive: &ExportedDrive,
+    drive: &ServerDrive,
     base_seq: u32,
     base_lba: u32,
     block_count: u16,
     stats: &mut MetricsSnapshot,
 ) {
-    let total_blocks = drive.device.total_blocks();
+    let Some(dev) = drive.block_dev() else {
+        return;
+    };
+    let total_blocks = dev.total_blocks();
     let req_blocks = block_count as usize;
     let mut b = 0usize;
 
@@ -485,7 +591,7 @@ fn handle_read_req(
         if sess
             .tx_ring
             .read_contiguous_from(seq, lba, run_len, |bufs| {
-                drive.device.read_blocks_scatter(lba, bufs)
+                dev.read_blocks_scatter(lba, bufs)
             })
             .is_err()
         {
@@ -530,14 +636,17 @@ fn handle_nack_bitmap(
     pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
-    drive: &ExportedDrive,
+    drive: &ServerDrive,
     base_seq: u32,
     base_lba: u32,
     bm: &NackBitmap,
     fallback_block: &mut AlignedBlock,
     stats: &mut MetricsSnapshot,
 ) {
-    let total_blocks = drive.device.total_blocks();
+    let Some(dev) = drive.block_dev() else {
+        return;
+    };
+    let total_blocks = dev.total_blocks();
     let mut cached_fallback_seq: Option<u32> = None;
 
     bm.for_each_missing(|b, c| {
@@ -562,7 +671,7 @@ fn handle_nack_bitmap(
                 return;
             }
             if cached_fallback_seq != Some(target_seq) {
-                if drive.device.read_block(lba, fallback_block).is_err() {
+                if dev.read_block(lba, fallback_block).is_err() {
                     return;
                 }
                 cached_fallback_seq = Some(target_seq);
@@ -596,13 +705,27 @@ fn handle_write_chunk(
     pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
-    drive: &ExportedDrive,
+    drive: &ServerDrive,
     hdr: &Header,
     plaintext: &[u8],
     batch_dup_write_acks: &mut Vec<(SocketAddr, u32)>,
     stats: &mut MetricsSnapshot,
 ) {
-    if drive.device.is_read_only() {
+    let Some(dev) = drive.block_dev() else {
+        send_write_ack(
+            sock,
+            send_batch,
+            pacer,
+            peer,
+            &mut sess.crypto,
+            hdr.seq_id,
+            hdr.lba,
+            WriteAckStatus::IoError,
+        );
+        let _ = send_batch.flush(sock, pacer);
+        return;
+    };
+    if dev.is_read_only() {
         send_write_ack(
             sock,
             send_batch,
@@ -617,7 +740,7 @@ fn handle_write_chunk(
         return;
     }
 
-    if (hdr.lba as u64) >= drive.device.total_blocks() {
+    if (hdr.lba as u64) >= dev.total_blocks() {
         send_write_ack(
             sock,
             send_batch,
@@ -671,10 +794,10 @@ fn handle_write_chunk(
         }
         WriteChunkOutcome::Complete { lba, sync_flush } => {
             let status = if let Some(blk) = sess.write_reassembler.block_for_commit(hdr.seq_id) {
-                match drive.device.write_block(lba, blk) {
+                match dev.write_block(lba, blk) {
                     Ok(()) => {
                         if sync_flush {
-                            if drive.device.flush().is_err() {
+                            if dev.flush().is_err() {
                                 WriteAckStatus::IoError
                             } else {
                                 stats.bytes_written += BLOCK_SIZE as u64;
@@ -739,7 +862,7 @@ fn print_startup_banner(
     identity: &IdentityKey,
     sock: &UdpBatchSocket,
     bound_addr: SocketAddr,
-    drives: &[ExportedDrive],
+    drives: &[ServerDrive],
     max_mbps: u32,
 ) {
     let buf_rep = sock.buf_report();
@@ -765,16 +888,23 @@ fn print_startup_banner(
     }
     println!(" Exported Drives:");
     for d in drives {
-        let gib = (d.device.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let gib = (d.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0);
+        let mode_label = if d.is_file_mode() {
+            "FILE-SHARE"
+        } else if d.is_o_direct() {
+            "O_DIRECT=true"
+        } else {
+            "O_DIRECT=false"
+        };
         println!(
-            "   drive_id={} | {:<18} | {} | {:.2} GiB ({} x 4KB) | {} | O_DIRECT={}",
+            "   drive_id={} | {:<18} | {} | {:.2} GiB ({} x 4KB) | {} | {}",
             d.drive_id,
             d.label,
-            d.device.path().display(),
+            d.path().display(),
             gib,
-            d.device.total_blocks(),
-            if d.device.is_read_only() { "RO" } else { "RW" },
-            d.device.is_o_direct(),
+            d.total_blocks(),
+            if d.is_read_only() { "RO" } else { "RW" },
+            mode_label,
         );
     }
     println!("============================================================");

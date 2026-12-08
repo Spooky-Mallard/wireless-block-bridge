@@ -443,7 +443,9 @@ impl SessionCrypto {
             | MsgType::DataChunk
             | MsgType::WriteChunk
             | MsgType::NackBitmap
-            | MsgType::WriteAck => {}
+            | MsgType::WriteAck
+            | MsgType::FileReq
+            | MsgType::FileResp => {}
             MsgType::HandshakeInit | MsgType::HandshakeResp => return Err(OpenError::Protocol),
         }
 

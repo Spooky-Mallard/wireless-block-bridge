@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::client::WblkClient;
 use crate::ntfs_fs::{FsEntry, MountedDriveFs};
-use crate::protocol::BLOCK_SIZE;
+use crate::protocol::{FileStatus, BLOCK_SIZE};
 use crate::storage::{read_bytes, write_bytes, BlockStore, ClientError};
 
 const RPC_VERSION: u32 = 2;
@@ -42,6 +43,11 @@ const NFSPROC3_LOOKUP: u32 = 3;
 const NFSPROC3_ACCESS: u32 = 4;
 const NFSPROC3_READ: u32 = 6;
 const NFSPROC3_WRITE: u32 = 7;
+const NFSPROC3_CREATE: u32 = 8;
+const NFSPROC3_MKDIR: u32 = 9;
+const NFSPROC3_REMOVE: u32 = 12;
+const NFSPROC3_RMDIR: u32 = 13;
+const NFSPROC3_RENAME: u32 = 14;
 const NFSPROC3_READDIR: u32 = 16;
 const NFSPROC3_READDIRPLUS: u32 = 17;
 const NFSPROC3_FSSTAT: u32 = 18;
@@ -58,10 +64,13 @@ const NFS3_OK: u32 = 0;
 const NFS3ERR_NOENT: u32 = 2;
 const NFS3ERR_IO: u32 = 5;
 const NFS3ERR_ACCES: u32 = 13;
+const NFS3ERR_EXIST: u32 = 17;
 const NFS3ERR_NOTDIR: u32 = 20;
 const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_INVAL: u32 = 22;
+const NFS3ERR_NOSPC: u32 = 28;
 const NFS3ERR_ROFS: u32 = 30;
+const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
 
 const NF3REG: u32 = 1;
@@ -102,6 +111,7 @@ pub enum NfsMountMode {
 pub enum ActiveNfsMode {
     Raw,
     Ntfs,
+    FileShare,
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +156,9 @@ enum NfsModeCtx {
         info_bytes: Vec<u8>,
     },
     Ntfs {
+        fs: Arc<MountedDriveFs>,
+    },
+    FileShare {
         fs: Arc<MountedDriveFs>,
     },
 }
@@ -220,9 +233,9 @@ impl NfsContext {
 
     fn write_fattr3_ntfs(&self, enc: &mut XdrEnc, entry: &FsEntry) {
         let (ftype, mode, nlink, size) = if entry.is_dir {
-            (NF3DIR, 0o555, 2, 4096u64)
+            (NF3DIR, if entry.writable { 0o755 } else { 0o555 }, 2, 4096u64)
         } else {
-            (NF3REG, 0o444, 1, entry.size)
+            (NF3REG, if entry.writable { 0o644 } else { 0o444 }, 1, entry.size)
         };
         let mtime = if entry.modified_secs > 0 {
             entry.modified_secs
@@ -380,6 +393,36 @@ impl NfsLoopbackServer {
         }
         let ctx = NfsContext::new_ntfs(store, fs);
         Self::spawn_with_context(Arc::new(ctx), bind_port, img_name, ActiveNfsMode::Ntfs, true)
+    }
+
+    /// Starts the NFSv3 server backed by a server-side RW/RO FileShare session.
+    pub fn start_file_share(client: Arc<WblkClient>, bind_port: u16) -> io::Result<Self> {
+        let info = client.info();
+        if !info.file_mode {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server drive is not exported in FILE-SHARE mode",
+            ));
+        }
+        let img_name = info.original_img_name();
+        let read_only = info.read_only;
+        let store: Arc<dyn BlockStore> = Arc::clone(&client) as Arc<dyn BlockStore>;
+        let fs = Arc::new(MountedDriveFs::open_remote_share(client));
+        let (uid, gid, boot_secs) = default_ids_and_time();
+        let ctx = NfsContext {
+            store,
+            mode: NfsModeCtx::FileShare { fs },
+            uid,
+            gid,
+            boot_secs,
+        };
+        Self::spawn_with_context(
+            Arc::new(ctx),
+            bind_port,
+            img_name,
+            ActiveNfsMode::FileShare,
+            read_only,
+        )
     }
 
     fn spawn_with_context(
@@ -596,6 +639,7 @@ fn dispatch_rpc(ctx: &NfsContext, msg: &[u8]) -> Vec<u8> {
                 info_bytes,
             } => handle_nfs3_raw(ctx, img_name, info_bytes, proc_num, &mut dec, &mut body),
             NfsModeCtx::Ntfs { fs } => handle_nfs3_ntfs(ctx, fs, proc_num, &mut dec, &mut body),
+            NfsModeCtx::FileShare { fs } => handle_nfs3_share(ctx, fs, proc_num, &mut dec, &mut body),
         },
         (PROG_MOUNT, _) | (PROG_NFS, _) => PROG_MISMATCH,
         _ => PROG_UNAVAIL,
@@ -636,7 +680,9 @@ fn handle_mount3(
             out.u32(0); // MNT3_OK
             match &ctx.mode {
                 NfsModeCtx::Raw { .. } => out.opaque(&FH_ROOT),
-                NfsModeCtx::Ntfs { fs } => out.opaque(&ntfs_fh(fs.root_rec())),
+                NfsModeCtx::Ntfs { fs } | NfsModeCtx::FileShare { fs } => {
+                    out.opaque(&ntfs_fh(fs.root_rec()))
+                }
             }
             out.u32(2); // auth_flavors count
             out.u32(0); // AUTH_NONE
@@ -1366,7 +1412,340 @@ fn map_client_err_to_nfs(err: &ClientError) -> u32 {
         ClientError::ReadOnly => NFS3ERR_ROFS,
         ClientError::OutOfRange { .. } => NFS3ERR_INVAL,
         ClientError::Pin(_) | ClientError::Crypto(_) => NFS3ERR_ACCES,
+        ClientError::RemoteFile(st) => match st {
+            FileStatus::NotFound | FileStatus::InvalidHandle => NFS3ERR_NOENT,
+            FileStatus::AlreadyExists => NFS3ERR_EXIST,
+            FileStatus::PermissionDenied => NFS3ERR_ACCES,
+            FileStatus::ReadOnly => NFS3ERR_ROFS,
+            FileStatus::NotDir => NFS3ERR_NOTDIR,
+            FileStatus::IsDir => NFS3ERR_ISDIR,
+            FileStatus::NotEmpty => NFS3ERR_NOTEMPTY,
+            FileStatus::InvalidPath => NFS3ERR_INVAL,
+            FileStatus::NoSpace => NFS3ERR_NOSPC,
+            FileStatus::Ok | FileStatus::IoError => NFS3ERR_IO,
+        },
         _ => NFS3ERR_IO,
+    }
+}
+
+fn skip_sattr3_and_size(dec: &mut XdrDec) -> Option<Option<u64>> {
+    let _ = dec.skip_opt_u32()?; // mode
+    let _ = dec.skip_opt_u32()?; // uid
+    let _ = dec.skip_opt_u32()?; // gid
+    let size = dec.opt_u64()?; // size
+    // atime: time_how (0=DONT_CHANGE, 1=SERVER, 2=CLIENT)
+    if dec.u32()? == 2 {
+        let _ = dec.u32()?;
+        let _ = dec.u32()?;
+    }
+    // mtime
+    if dec.u32()? == 2 {
+        let _ = dec.u32()?;
+        let _ = dec.u32()?;
+    }
+    Some(size)
+}
+
+fn handle_nfs3_share(
+    ctx: &NfsContext,
+    fs: &MountedDriveFs,
+    proc_num: u32,
+    dec: &mut XdrDec,
+    out: &mut XdrEnc,
+) -> u32 {
+    match proc_num {
+        NFSPROC3_NULL | NFSPROC3_GETATTR | NFSPROC3_LOOKUP | NFSPROC3_READ | NFSPROC3_READDIR
+        | NFSPROC3_READDIRPLUS | NFSPROC3_FSINFO | NFSPROC3_PATHCONF => {
+            handle_nfs3_ntfs(ctx, fs, proc_num, dec, out)
+        }
+        NFSPROC3_ACCESS => {
+            let (Some(fh), Some(requested)) = (dec.opaque(), dec.u32()) else {
+                return GARBAGE_ARGS;
+            };
+            let Some(rec) = parse_ntfs_fh(fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_post_op_attr_ntfs(out, None);
+                return SUCCESS;
+            };
+            let Ok(entry) = fs.stat_rec(rec) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_post_op_attr_ntfs(out, None);
+                return SUCCESS;
+            };
+            let allowed = if fs.is_writable() {
+                if entry.is_dir {
+                    ACCESS3_READ
+                        | ACCESS3_LOOKUP
+                        | ACCESS3_MODIFY
+                        | ACCESS3_EXTEND
+                        | ACCESS3_DELETE
+                        | ACCESS3_EXECUTE
+                } else {
+                    ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE
+                }
+            } else if entry.is_dir {
+                ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE
+            } else {
+                ACCESS3_READ
+            };
+            out.u32(NFS3_OK);
+            ctx.write_post_op_attr_ntfs(out, Some(&entry));
+            out.u32(requested & allowed);
+            SUCCESS
+        }
+        NFSPROC3_FSSTAT => {
+            let Some(fh) = dec.opaque() else {
+                return GARBAGE_ARGS;
+            };
+            let entry = parse_ntfs_fh(fh).and_then(|rec| fs.stat_rec(rec).ok());
+            if entry.is_none() {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_post_op_attr_ntfs(out, None);
+                return SUCCESS;
+            }
+            let (total, free, avail) = fs
+                .statfs()
+                .unwrap_or_else(|_| (fs.volume_bytes(), 1_000_000, 1_000_000));
+            write_fsstat_ok(out, total, free, avail, |o| {
+                ctx.write_post_op_attr_ntfs(o, entry.as_ref())
+            });
+            SUCCESS
+        }
+        NFSPROC3_SETATTR => {
+            let Some(fh) = dec.opaque() else {
+                return GARBAGE_ARGS;
+            };
+            let Some(new_size_opt) = skip_sattr3_and_size(dec) else {
+                return GARBAGE_ARGS;
+            };
+            let Some(guard) = dec.u32() else {
+                return GARBAGE_ARGS;
+            };
+            if guard != 0 {
+                if dec.u32().is_none() || dec.u32().is_none() {
+                    return GARBAGE_ARGS;
+                }
+            }
+            let Some(rec) = parse_ntfs_fh(fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            if !fs.is_writable() {
+                let entry = fs.stat_rec(rec).ok();
+                out.u32(NFS3ERR_ROFS);
+                ctx.write_wcc_data_ntfs(out, entry.as_ref());
+                return SUCCESS;
+            }
+            let res = if let Some(sz) = new_size_opt {
+                fs.truncate_rec(rec, sz)
+            } else {
+                fs.stat_rec_client(rec)
+            };
+            match res {
+                Ok(entry) => {
+                    out.u32(NFS3_OK);
+                    ctx.write_wcc_data_ntfs(out, Some(&entry));
+                }
+                Err(e) => {
+                    out.u32(map_client_err_to_nfs(&e));
+                    let entry = fs.stat_rec(rec).ok();
+                    ctx.write_wcc_data_ntfs(out, entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_WRITE => {
+            let (Some(fh), Some(offset), Some(count), Some(_stable), Some(data)) = (
+                dec.opaque(),
+                dec.u64(),
+                dec.u32(),
+                dec.u32(),
+                dec.opaque(),
+            ) else {
+                return GARBAGE_ARGS;
+            };
+            let Some(rec) = parse_ntfs_fh(fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            let take = (count as usize).min(data.len()).min(MAX_NFS_IO_BYTES);
+            match fs.write_file_rec(rec, offset, &data[..take]) {
+                Ok(entry) => {
+                    out.u32(NFS3_OK);
+                    ctx.write_wcc_data_ntfs(out, Some(&entry));
+                    out.u32(take as u32);
+                    out.u32(FILE_SYNC);
+                    out.raw(&WRITE_VERF);
+                }
+                Err(e) => {
+                    out.u32(map_client_err_to_nfs(&e));
+                    let entry = fs.stat_rec(rec).ok();
+                    ctx.write_wcc_data_ntfs(out, entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_CREATE => {
+            let (Some(dir_fh), Some(name), Some(how)) = (dec.opaque(), dec.string(), dec.u32())
+            else {
+                return GARBAGE_ARGS;
+            };
+            let exclusive = match how {
+                0 => {
+                    if skip_sattr3_and_size(dec).is_none() {
+                        return GARBAGE_ARGS;
+                    }
+                    false
+                }
+                1 => {
+                    if skip_sattr3_and_size(dec).is_none() {
+                        return GARBAGE_ARGS;
+                    }
+                    true
+                }
+                2 => {
+                    if dec.fixed::<8>().is_none() {
+                        return GARBAGE_ARGS;
+                    }
+                    false
+                }
+                _ => return GARBAGE_ARGS,
+            };
+            let Some(dir_rec) = parse_ntfs_fh(dir_fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            match fs.create_in_dir_rec(dir_rec, name, exclusive) {
+                Ok(child) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    let child_fh = ntfs_fh(child.rec_num);
+                    out.u32(NFS3_OK);
+                    out.bool(true);
+                    out.opaque(&child_fh);
+                    ctx.write_post_op_attr_ntfs(out, Some(&child));
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+                Err(e) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    out.u32(map_client_err_to_nfs(&e));
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_MKDIR => {
+            let (Some(dir_fh), Some(name)) = (dec.opaque(), dec.string()) else {
+                return GARBAGE_ARGS;
+            };
+            if skip_sattr3_and_size(dec).is_none() {
+                return GARBAGE_ARGS;
+            }
+            let Some(dir_rec) = parse_ntfs_fh(dir_fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            match fs.mkdir_in_dir_rec(dir_rec, name) {
+                Ok(child) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    let child_fh = ntfs_fh(child.rec_num);
+                    out.u32(NFS3_OK);
+                    out.bool(true);
+                    out.opaque(&child_fh);
+                    ctx.write_post_op_attr_ntfs(out, Some(&child));
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+                Err(e) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    out.u32(map_client_err_to_nfs(&e));
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_REMOVE | NFSPROC3_RMDIR => {
+            let (Some(dir_fh), Some(name)) = (dec.opaque(), dec.string()) else {
+                return GARBAGE_ARGS;
+            };
+            let Some(dir_rec) = parse_ntfs_fh(dir_fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            let is_dir = proc_num == NFSPROC3_RMDIR;
+            match fs.remove_in_dir_rec(dir_rec, name, is_dir) {
+                Ok(()) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    out.u32(NFS3_OK);
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+                Err(e) => {
+                    let dir_entry = fs.stat_rec(dir_rec).ok();
+                    out.u32(map_client_err_to_nfs(&e));
+                    ctx.write_wcc_data_ntfs(out, dir_entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_RENAME => {
+            let (Some(from_fh), Some(from_name), Some(to_fh), Some(to_name)) =
+                (dec.opaque(), dec.string(), dec.opaque(), dec.string())
+            else {
+                return GARBAGE_ARGS;
+            };
+            let (Some(from_rec), Some(to_rec)) = (parse_ntfs_fh(from_fh), parse_ntfs_fh(to_fh))
+            else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            match fs.rename_in_dir_rec(from_rec, from_name, to_rec, to_name) {
+                Ok(()) => {
+                    let from_e = fs.stat_rec(from_rec).ok();
+                    let to_e = fs.stat_rec(to_rec).ok();
+                    out.u32(NFS3_OK);
+                    ctx.write_wcc_data_ntfs(out, from_e.as_ref());
+                    ctx.write_wcc_data_ntfs(out, to_e.as_ref());
+                }
+                Err(e) => {
+                    let from_e = fs.stat_rec(from_rec).ok();
+                    let to_e = fs.stat_rec(to_rec).ok();
+                    out.u32(map_client_err_to_nfs(&e));
+                    ctx.write_wcc_data_ntfs(out, from_e.as_ref());
+                    ctx.write_wcc_data_ntfs(out, to_e.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        NFSPROC3_COMMIT => {
+            let (Some(fh), Some(_offset), Some(_count)) = (dec.opaque(), dec.u64(), dec.u32())
+            else {
+                return GARBAGE_ARGS;
+            };
+            let Some(rec) = parse_ntfs_fh(fh) else {
+                out.u32(NFS3ERR_STALE);
+                ctx.write_wcc_data_ntfs(out, None);
+                return SUCCESS;
+            };
+            match fs.commit_rec(rec) {
+                Ok(entry) => {
+                    out.u32(NFS3_OK);
+                    ctx.write_wcc_data_ntfs(out, Some(&entry));
+                    out.raw(&WRITE_VERF);
+                }
+                Err(e) => {
+                    out.u32(map_client_err_to_nfs(&e));
+                    let entry = fs.stat_rec(rec).ok();
+                    ctx.write_wcc_data_ntfs(out, entry.as_ref());
+                }
+            }
+            SUCCESS
+        }
+        _ => PROC_UNAVAIL,
     }
 }
 

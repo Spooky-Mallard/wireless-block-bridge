@@ -234,7 +234,18 @@ private fun DriveCard(vm: WblkViewModel, card: AndroidDriveCardState) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(card.info.label, color = WblkColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(
-                        String.format(Locale.US, "ID #%d • %.2f GiB • %s", card.info.driveId, card.info.sizeGiB, if (card.info.oDirect) "O_DIRECT" else "BUF"),
+                        String.format(
+                            Locale.US,
+                            "ID #%d • %.2f GiB • %s",
+                            card.info.driveId,
+                            card.info.sizeGiB,
+                            when {
+                                card.info.fileMode && card.info.writable -> "FILE-RW"
+                                card.info.fileMode -> "FILE-RO"
+                                card.info.oDirect -> "O_DIRECT (RO)"
+                                else -> "BUF (RO)"
+                            },
+                        ),
                         color = WblkColors.TextSecondary,
                         fontFamily = MonoFont,
                         fontSize = 11.sp,
@@ -280,7 +291,17 @@ private fun DriveCard(vm: WblkViewModel, card: AndroidDriveCardState) {
                         colors = ButtonDefaults.buttonColors(containerColor = WblkColors.AccentCobalt),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(if (card.isMounting) "Parsing NTFS & Mounting..." else "Mount in Files App")
+                        Text(
+                            if (card.isMounting) {
+                                if (card.info.fileMode) "Connecting Share..." else "Parsing NTFS & Mounting..."
+                            } else {
+                                if (card.info.fileMode && card.info.writable) {
+                                    "Mount RW in Files App"
+                                } else {
+                                    "Mount in Files App"
+                                }
+                            }
+                        )
                     }
                 }
             }

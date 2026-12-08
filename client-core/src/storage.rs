@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::crypto::CryptoError;
 use crate::known_servers::PinError;
 use crate::net::SocketBufReport;
-use crate::protocol::{AlignedBlock, DriveCatalogEntry, ProtocolError, BLOCK_SIZE};
+use crate::protocol::{AlignedBlock, DriveCatalogEntry, FileStatus, ProtocolError, BLOCK_SIZE};
 
 #[derive(Debug, Clone)]
 pub struct DriveInfo {
@@ -18,6 +18,7 @@ pub struct DriveInfo {
     pub total_blocks: u64,
     pub read_only: bool,
     pub o_direct: bool,
+    pub file_mode: bool,
     pub capabilities: u32,
     pub catalog: Vec<DriveCatalogEntry>,
     pub session_fingerprint: String,
@@ -110,6 +111,7 @@ pub enum ClientError {
     ReadOnly,
     OutOfRange { lba: u64, total_blocks: u64 },
     RemoteIoError,
+    RemoteFile(FileStatus),
     InvalidConfig(String),
 }
 
@@ -126,6 +128,7 @@ impl fmt::Display for ClientError {
                 write!(f, "LBA {lba} out of range (total_blocks={total_blocks})")
             }
             Self::RemoteIoError => write!(f, "remote server reported disk I/O error"),
+            Self::RemoteFile(st) => write!(f, "remote file error: {}", st.message()),
             Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
         }
     }

@@ -16,9 +16,10 @@ use wblk_core::crypto::parse_pubkey_base64;
 use wblk_core::ntfs_fs::{FsEntry, MountedDriveFs};
 use wblk_core::prefetch::PrefetchBlockStore;
 use wblk_core::protocol::{
-    AlignedBlock, BLOCK_SIZE, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    AlignedBlock, FileStatus, BLOCK_SIZE, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_FILE_MODE,
+    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
 };
-use wblk_core::storage::{BlockStore, ClientStats};
+use wblk_core::storage::{BlockStore, ClientError, ClientStats};
 
 static MOUNTED_DRIVES: OnceLock<Mutex<BTreeMap<u16, Arc<MountedDriveFs>>>> = OnceLock::new();
 
@@ -79,6 +80,7 @@ struct ScanDriveItem {
     size_gib: f64,
     writable: bool,
     o_direct: bool,
+    file_mode: bool,
 }
 
 #[derive(Serialize)]
@@ -102,6 +104,8 @@ struct MountResponse {
     fs_type: String,
     total_bytes: u64,
     root_doc_id: String,
+    file_mode: bool,
+    writable: bool,
 }
 
 #[derive(Serialize)]
@@ -112,6 +116,43 @@ struct MountedSummary {
     fs_type: String,
     total_bytes: u64,
     root_doc_id: String,
+    file_mode: bool,
+    writable: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenFileResponse {
+    ok: bool,
+    error: Option<String>,
+    handle_id: u32,
+    size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MutateEntryResponse {
+    ok: bool,
+    error: Option<String>,
+    already_exists: bool,
+    entry: Option<FsEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BasicResponse {
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatFsResponse {
+    ok: bool,
+    error: Option<String>,
+    total_bytes: u64,
+    free_bytes: u64,
+    avail_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -190,6 +231,7 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeS
                     / (1024.0 * 1024.0 * 1024.0),
                 writable: (d.flags & DRIVE_FLAG_READ_ONLY) == 0,
                 o_direct: (d.flags & DRIVE_FLAG_O_DIRECT) != 0,
+                file_mode: (d.flags & DRIVE_FLAG_FILE_MODE) != 0,
             })
             .collect();
         Ok(ScanResponse {
@@ -236,16 +278,23 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeM
     let res = (|| -> Result<MountResponse, String> {
         let cfg = build_client_config(&addr, did, &pk, use_tofu, &ks, DEFAULT_WINDOW_BLOCKS)?;
         let client = Arc::new(WblkClient::connect(cfg).map_err(|e| e.to_string())?);
-        let store: Arc<dyn BlockStore> = Arc::new(PrefetchBlockStore::new(client));
-        let fs = Arc::new(MountedDriveFs::open(store));
+        let info = client.info();
+        let fs = if info.file_mode {
+            Arc::new(MountedDriveFs::open_remote_share(client))
+        } else {
+            let store: Arc<dyn BlockStore> = Arc::new(PrefetchBlockStore::new(client));
+            Arc::new(MountedDriveFs::open(store))
+        };
         let resp = MountResponse {
             ok: true,
             error: None,
             drive_id: did,
             label: fs.info.display_dir_name(),
             fs_type: fs.fs_type.clone(),
-            total_bytes: fs.info.total_bytes(),
+            total_bytes: fs.volume_bytes(),
             root_doc_id: fs.root_doc_id(),
+            file_mode: fs.is_file_mode(),
+            writable: fs.is_writable(),
         };
         mounts_map().lock().unwrap().insert(did, fs);
         Ok(resp)
@@ -261,6 +310,8 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeM
             fs_type: String::new(),
             total_bytes: 0,
             root_doc_id: String::new(),
+            file_mode: false,
+            writable: false,
         },
     };
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
@@ -302,6 +353,8 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeM
                 fs_type: fs.fs_type.clone(),
                 total_bytes: fs.info.total_bytes(),
                 root_doc_id: fs.root_doc_id(),
+                file_mode: fs.is_file_mode(),
+                writable: fs.is_writable(),
             })
             .collect()
     };
@@ -451,6 +504,9 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeR
         let cfg = build_client_config(&addr, did, &pk, use_tofu, &ks, win)?;
         let hs_t0 = Instant::now();
         let client = Arc::new(WblkClient::connect(cfg).map_err(|e| e.to_string())?);
+        if client.info().file_mode {
+            return Err("Drive is exported in FILE-SHARE mode; benchmark applies to raw block mode only".to_string());
+        }
         let handshake_ms = hs_t0.elapsed().as_secs_f64() * 1000.0;
 
         let store: Arc<dyn BlockStore> = if use_prefetch {
@@ -535,6 +591,317 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeR
             error: Some(e),
             handshake_ms: 0.0,
             phases: Vec::new(),
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeOpenFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    doc_id: JString,
+    read: jboolean,
+    write: jboolean,
+    create: jboolean,
+    truncate: jboolean,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let doc = jstr(&mut env, doc_id);
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+
+    let resp = match fs_opt {
+        None => OpenFileResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+            handle_id: 0,
+            size: 0,
+        },
+        Some(fs) => match fs.open_file(
+            &doc,
+            read != JNI_FALSE,
+            write != JNI_FALSE,
+            create != JNI_FALSE,
+            truncate != JNI_FALSE,
+        ) {
+            Ok((handle_id, size)) => OpenFileResponse {
+                ok: true,
+                error: None,
+                handle_id,
+                size,
+            },
+            Err(e) => OpenFileResponse {
+                ok: false,
+                error: Some(e.to_string()),
+                handle_id: 0,
+                size: 0,
+            },
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeCloseFile(
+    _env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    handle_id: jint,
+) -> jboolean {
+    let did = drive_id.max(0) as u16;
+    let hid = handle_id.max(0) as u32;
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let ok = fs_opt.is_some_and(|fs| fs.close_file(hid).is_ok());
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeReadHandle(
+    env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    handle_id: jint,
+    offset: jlong,
+    length: jint,
+) -> jbyteArray {
+    let did = drive_id.max(0) as u16;
+    let hid = handle_id.max(0) as u32;
+    let off = offset.max(0) as u64;
+    let len = length.max(0) as usize;
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let Some(fs) = fs_opt else {
+        return std::ptr::null_mut();
+    };
+    match fs.read_handle(hid, off, len) {
+        Ok(bytes) => env
+            .byte_array_from_slice(&bytes)
+            .map(JByteArray::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeWriteHandle(
+    env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    handle_id: jint,
+    offset: jlong,
+    data: JByteArray,
+    length: jint,
+) -> jint {
+    let did = drive_id.max(0) as u16;
+    let hid = handle_id.max(0) as u32;
+    let off = offset.max(0) as u64;
+    let want_len = length.max(0) as usize;
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let Some(fs) = fs_opt else {
+        return -1;
+    };
+    let Ok(raw) = env.convert_byte_array(&data) else {
+        return -1;
+    };
+    let send_len = want_len.min(raw.len());
+    match fs.write_handle(hid, off, &raw[..send_len]) {
+        Ok(_) => send_len as jint,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeFsyncHandle(
+    _env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    handle_id: jint,
+) -> jboolean {
+    let did = drive_id.max(0) as u16;
+    let hid = handle_id.max(0) as u32;
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let ok = fs_opt.is_some_and(|fs| fs.fsync_handle(hid).is_ok());
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeCreateFile(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    parent_doc_id: JString,
+    name: JString,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let parent = jstr(&mut env, parent_doc_id);
+    let fname = jstr(&mut env, name);
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let resp = match fs_opt {
+        None => MutateEntryResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+            already_exists: false,
+            entry: None,
+        },
+        Some(fs) => match fs.create_file(&parent, &fname) {
+            Ok(entry) => MutateEntryResponse {
+                ok: true,
+                error: None,
+                already_exists: false,
+                entry: Some(entry),
+            },
+            Err(e) => MutateEntryResponse {
+                ok: false,
+                already_exists: matches!(e, ClientError::RemoteFile(FileStatus::AlreadyExists)),
+                error: Some(e.to_string()),
+                entry: None,
+            },
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeMkdir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    parent_doc_id: JString,
+    name: JString,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let parent = jstr(&mut env, parent_doc_id);
+    let dname = jstr(&mut env, name);
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let resp = match fs_opt {
+        None => MutateEntryResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+            already_exists: false,
+            entry: None,
+        },
+        Some(fs) => match fs.mkdir(&parent, &dname) {
+            Ok(entry) => MutateEntryResponse {
+                ok: true,
+                error: None,
+                already_exists: false,
+                entry: Some(entry),
+            },
+            Err(e) => MutateEntryResponse {
+                ok: false,
+                already_exists: matches!(e, ClientError::RemoteFile(FileStatus::AlreadyExists)),
+                error: Some(e.to_string()),
+                entry: None,
+            },
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeDeleteEntry(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    doc_id: JString,
+    recursive: jboolean,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let doc = jstr(&mut env, doc_id);
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let resp = match fs_opt {
+        None => BasicResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+        },
+        Some(fs) => match fs.delete_entry(&doc, recursive != JNI_FALSE) {
+            Ok(()) => BasicResponse {
+                ok: true,
+                error: None,
+            },
+            Err(e) => BasicResponse {
+                ok: false,
+                error: Some(e.to_string()),
+            },
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeRenameEntry(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+    doc_id: JString,
+    new_name: JString,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let doc = jstr(&mut env, doc_id);
+    let nname = jstr(&mut env, new_name);
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let resp = match fs_opt {
+        None => MutateEntryResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+            already_exists: false,
+            entry: None,
+        },
+        Some(fs) => match fs.rename_entry(&doc, &nname) {
+            Ok(entry) => MutateEntryResponse {
+                ok: true,
+                error: None,
+                already_exists: false,
+                entry: Some(entry),
+            },
+            Err(e) => MutateEntryResponse {
+                ok: false,
+                already_exists: matches!(e, ClientError::RemoteFile(FileStatus::AlreadyExists)),
+                error: Some(e.to_string()),
+                entry: None,
+            },
+        },
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeStatFs(
+    mut env: JNIEnv,
+    _cls: JClass,
+    drive_id: jint,
+) -> jstring {
+    let did = drive_id.max(0) as u16;
+    let fs_opt = mounts_map().lock().unwrap().get(&did).cloned();
+    let resp = match fs_opt {
+        None => StatFsResponse {
+            ok: false,
+            error: Some(format!("drive {did} not mounted")),
+            total_bytes: 0,
+            free_bytes: 0,
+            avail_bytes: 0,
+        },
+        Some(fs) => match fs.statfs() {
+            Ok((total_bytes, free_bytes, avail_bytes)) => StatFsResponse {
+                ok: true,
+                error: None,
+                total_bytes,
+                free_bytes,
+                avail_bytes,
+            },
+            Err(e) => StatFsResponse {
+                ok: false,
+                error: Some(e.to_string()),
+                total_bytes: 0,
+                free_bytes: 0,
+                avail_bytes: 0,
+            },
         },
     };
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string());

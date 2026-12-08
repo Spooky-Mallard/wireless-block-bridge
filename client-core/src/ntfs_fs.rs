@@ -10,7 +10,11 @@ use ntfs::structured_values::NtfsFileNamespace;
 use ntfs::{Ntfs, NtfsReadSeek};
 use serde::Serialize;
 
-use crate::storage::{read_bytes, BlockStore, ClientStats, DriveInfo};
+use crate::client::WblkClient;
+use crate::protocol::{
+    FileMeta, FileStatus, FILE_OPEN_CREATE, FILE_OPEN_READ, FILE_OPEN_TRUNCATE, FILE_OPEN_WRITE,
+};
+use crate::storage::{read_bytes, BlockStore, ClientError, ClientStats, DriveInfo};
 
 const MAX_DIR_CACHE: usize = 2048;
 const MAX_NODE_CACHE: usize = 16384;
@@ -81,6 +85,7 @@ pub struct FsEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified_ms: i64,
+    pub writable: bool,
     #[serde(skip)]
     pub rec_num: u64,
     #[serde(skip)]
@@ -202,12 +207,105 @@ struct NtfsCachedState {
     extent_lru: VecDeque<u64>,
 }
 
+struct RemoteShareState {
+    client: Arc<WblkClient>,
+    writable: bool,
+    path_to_id: HashMap<String, u64>,
+    id_to_path: HashMap<u64, String>,
+    parent_map: HashMap<u64, u64>,
+    next_rec_id: u64,
+}
+
+impl RemoteShareState {
+    fn new(client: Arc<WblkClient>, writable: bool) -> Self {
+        let mut path_to_id = HashMap::new();
+        let mut id_to_path = HashMap::new();
+        let mut parent_map = HashMap::new();
+        path_to_id.insert(String::new(), 1);
+        id_to_path.insert(1, String::new());
+        parent_map.insert(1, 1);
+        Self {
+            client,
+            writable,
+            path_to_id,
+            id_to_path,
+            parent_map,
+            next_rec_id: 2,
+        }
+    }
+
+    fn ensure_id(&mut self, norm_rel: &str, parent_rec: Option<u64>) -> u64 {
+        if let Some(&id) = self.path_to_id.get(norm_rel) {
+            if let Some(p) = parent_rec {
+                self.parent_map.insert(id, p);
+            }
+            return id;
+        }
+        let id = self.next_rec_id.max(2);
+        self.next_rec_id = id.saturating_add(1);
+        let owned = norm_rel.to_string();
+        self.path_to_id.insert(owned.clone(), id);
+        self.id_to_path.insert(id, owned);
+        if let Some(p) = parent_rec {
+            self.parent_map.insert(id, p);
+        }
+        id
+    }
+
+    fn remove_rel(&mut self, norm_rel: &str) {
+        if norm_rel.is_empty() {
+            return;
+        }
+        let prefix = format!("{norm_rel}/");
+        let victims: Vec<(String, u64)> = self
+            .path_to_id
+            .iter()
+            .filter(|(p, _)| *p == norm_rel || p.starts_with(&prefix))
+            .map(|(p, &id)| (p.clone(), id))
+            .collect();
+        for (p, id) in victims {
+            self.path_to_id.remove(&p);
+            self.id_to_path.remove(&id);
+            self.parent_map.remove(&id);
+        }
+    }
+
+    fn rename_rel(&mut self, old_rel: &str, new_rel: &str, new_parent: u64) {
+        if old_rel.is_empty() || new_rel.is_empty() {
+            return;
+        }
+        let old_prefix = format!("{old_rel}/");
+        let updates: Vec<(String, String, u64)> = self
+            .path_to_id
+            .iter()
+            .filter(|(p, _)| *p == old_rel || p.starts_with(&old_prefix))
+            .map(|(p, &id)| {
+                let updated = if p == old_rel {
+                    new_rel.to_string()
+                } else {
+                    format!("{new_rel}{}", &p[old_rel.len()..])
+                };
+                (p.clone(), updated, id)
+            })
+            .collect();
+        for (old_p, new_p, id) in updates {
+            self.path_to_id.remove(&old_p);
+            self.path_to_id.insert(new_p.clone(), id);
+            self.id_to_path.insert(id, new_p);
+            if old_p == old_rel {
+                self.parent_map.insert(id, new_parent);
+            }
+        }
+    }
+}
+
 enum FsBackend {
     Ntfs(Box<NtfsCachedState>),
     RawImage {
         img_name: String,
         info_bytes: Vec<u8>,
     },
+    RemoteShare(RemoteShareState),
 }
 
 pub struct MountedDriveFs {
@@ -220,6 +318,26 @@ pub struct MountedDriveFs {
 }
 
 impl MountedDriveFs {
+    pub fn open_remote_share(client: Arc<WblkClient>) -> Self {
+        let info = client.info();
+        let drive_id = info.drive_id;
+        let writable = !info.read_only;
+        let fs_type = if writable {
+            "SHARE-RW".to_string()
+        } else {
+            "SHARE-RO".to_string()
+        };
+        let store: Arc<dyn BlockStore> = client.clone();
+        Self {
+            drive_id,
+            info,
+            fs_type,
+            store,
+            base_offset: 0,
+            backend: Mutex::new(FsBackend::RemoteShare(RemoteShareState::new(client, writable))),
+        }
+    }
+
     pub fn open(store: Arc<dyn BlockStore>) -> Self {
         let info = store.info();
         let drive_id = info.drive_id;
@@ -240,6 +358,7 @@ impl MountedDriveFs {
                     is_dir: true,
                     size: 0,
                     modified_ms: 0,
+                    writable: false,
                     rec_num: root_rec,
                     modified_secs: 0,
                     created_secs: 0,
@@ -294,16 +413,34 @@ impl MountedDriveFs {
         self.fs_type == "NTFS"
     }
 
+    pub fn is_file_mode(&self) -> bool {
+        matches!(&*self.backend.lock().unwrap(), FsBackend::RemoteShare(_))
+    }
+
+    pub fn is_writable(&self) -> bool {
+        matches!(
+            &*self.backend.lock().unwrap(),
+            FsBackend::RemoteShare(s) if s.writable
+        )
+    }
+
     pub fn stats(&self) -> ClientStats {
         self.store.stats()
     }
 
     pub fn volume_bytes(&self) -> u64 {
-        let guard = self.backend.lock().unwrap();
-        match &*guard {
-            FsBackend::Ntfs(s) => s.total_size_bytes,
-            FsBackend::RawImage { .. } => self.info.total_bytes(),
-        }
+        let share_client = {
+            let guard = self.backend.lock().unwrap();
+            match &*guard {
+                FsBackend::Ntfs(s) => return s.total_size_bytes,
+                FsBackend::RawImage { .. } => return self.info.total_bytes(),
+                FsBackend::RemoteShare(s) => Arc::clone(&s.client),
+            }
+        };
+        share_client
+            .file_statfs()
+            .map(|(total, _, _)| total)
+            .unwrap_or_else(|_| self.info.total_bytes())
     }
 
     pub fn root_rec(&self) -> u64 {
@@ -311,6 +448,7 @@ impl MountedDriveFs {
         match &*guard {
             FsBackend::Ntfs(s) => s.root_rec,
             FsBackend::RawImage { .. } => 0,
+            FsBackend::RemoteShare(_) => 1,
         }
     }
 
@@ -323,42 +461,100 @@ impl MountedDriveFs {
         match &*guard {
             FsBackend::Ntfs(s) => s.parent_map.get(&rec_num).copied(),
             FsBackend::RawImage { .. } => Some(0),
+            FsBackend::RemoteShare(s) => s.parent_map.get(&rec_num).copied(),
         }
     }
 
     pub fn stat_rec(&self, rec_num: u64) -> Result<FsEntry, String> {
-        let mut guard = self.backend.lock().unwrap();
-        let FsBackend::Ntfs(state) = &mut *guard else {
-            return Err("stat_rec requires NTFS backend".to_string());
+        let share_ctx = {
+            let mut guard = self.backend.lock().unwrap();
+            match &mut *guard {
+                FsBackend::Ntfs(state) => {
+                    if let Some(cached) = state.node_cache.get(&rec_num) {
+                        return Ok(cached.clone());
+                    }
+                    let doc_id = if rec_num == state.root_rec {
+                        format!("d:{}:root", self.drive_id)
+                    } else {
+                        format!("d:{}:rec:{rec_num}", self.drive_id)
+                    };
+                    let entry = read_ntfs_entry(
+                        state,
+                        rec_num,
+                        doc_id,
+                        if rec_num == state.root_rec {
+                            Some(self.info.display_dir_name())
+                        } else {
+                            None
+                        },
+                    )?;
+                    cache_node(state, rec_num, entry.clone());
+                    return Ok(entry);
+                }
+                FsBackend::RemoteShare(state) => {
+                    let rel = state
+                        .id_to_path
+                        .get(&rec_num)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown share rec {rec_num}"))?;
+                    Some((Arc::clone(&state.client), state.writable, rel))
+                }
+                FsBackend::RawImage { .. } => None,
+            }
         };
-        if let Some(cached) = state.node_cache.get(&rec_num) {
-            return Ok(cached.clone());
-        }
-        let doc_id = if rec_num == state.root_rec {
-            format!("d:{}:root", self.drive_id)
-        } else {
-            format!("d:{}:rec:{rec_num}", self.drive_id)
+
+        let Some((client, drive_writable, norm_rel)) = share_ctx else {
+            return Err("stat_rec requires NTFS or file-share backend".to_string());
         };
-        let entry = read_ntfs_entry(
-            state,
-            rec_num,
-            doc_id,
-            if rec_num == state.root_rec {
-                Some(self.info.display_dir_name())
-            } else {
-                None
-            },
-        )?;
-        cache_node(state, rec_num, entry.clone());
-        Ok(entry)
+        let meta = client.file_stat(&norm_rel).map_err(|e| e.to_string())?;
+        Ok(self.share_meta_to_entry(rec_num, &norm_rel, None, meta, drive_writable))
     }
 
     pub fn list_dir_rec(&self, dir_rec: u64) -> Result<Vec<FsEntry>, String> {
-        let mut guard = self.backend.lock().unwrap();
-        let FsBackend::Ntfs(state) = &mut *guard else {
-            return Err("list_dir_rec requires NTFS backend".to_string());
+        let share_ctx = {
+            let mut guard = self.backend.lock().unwrap();
+            match &mut *guard {
+                FsBackend::Ntfs(state) => {
+                    return list_dir_rec_locked(
+                        self.drive_id,
+                        &self.info.display_dir_name(),
+                        state,
+                        dir_rec,
+                    );
+                }
+                FsBackend::RemoteShare(state) => {
+                    let rel = state
+                        .id_to_path
+                        .get(&dir_rec)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown share dir rec {dir_rec}"))?;
+                    Some((Arc::clone(&state.client), state.writable, rel))
+                }
+                FsBackend::RawImage { .. } => None,
+            }
         };
-        list_dir_rec_locked(self.drive_id, &self.info.display_dir_name(), state, dir_rec)
+
+        let Some((client, drive_writable, dir_rel)) = share_ctx else {
+            return Err("list_dir_rec requires NTFS or file-share backend".to_string());
+        };
+        let raw_items = client.file_list_dir(&dir_rel).map_err(|e| e.to_string())?;
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err("backend mismatch".to_string());
+        };
+        let mut out = Vec::with_capacity(raw_items.len());
+        for (name, meta) in raw_items {
+            let child_rel = join_rel(&dir_rel, &name);
+            let cid = state.ensure_id(&child_rel, Some(dir_rec));
+            out.push(self.share_meta_to_entry(
+                cid,
+                &child_rel,
+                Some(name),
+                meta,
+                drive_writable,
+            ));
+        }
+        Ok(out)
     }
 
     pub fn lookup_child_rec(&self, dir_rec: u64, name: &str) -> Result<Option<FsEntry>, String> {
@@ -369,6 +565,44 @@ impl MountedDriveFs {
             let parent = self.parent_rec(dir_rec).unwrap_or_else(|| self.root_rec());
             return self.stat_rec(parent).map(Some);
         }
+
+        let share_ctx = {
+            let guard = self.backend.lock().unwrap();
+            match &*guard {
+                FsBackend::RemoteShare(state) => {
+                    let dir_rel = state
+                        .id_to_path
+                        .get(&dir_rec)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown share dir rec {dir_rec}"))?;
+                    Some((Arc::clone(&state.client), state.writable, dir_rel))
+                }
+                _ => None,
+            }
+        };
+
+        if let Some((client, drive_writable, dir_rel)) = share_ctx {
+            let child_rel = join_rel(&dir_rel, name);
+            match client.file_stat(&child_rel) {
+                Ok(meta) => {
+                    let mut guard = self.backend.lock().unwrap();
+                    let FsBackend::RemoteShare(state) = &mut *guard else {
+                        return Err("backend mismatch".to_string());
+                    };
+                    let cid = state.ensure_id(&child_rel, Some(dir_rec));
+                    return Ok(Some(self.share_meta_to_entry(
+                        cid,
+                        &child_rel,
+                        Some(name.to_string()),
+                        meta,
+                        drive_writable,
+                    )));
+                }
+                Err(ClientError::RemoteFile(FileStatus::NotFound)) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+
         let children = self.list_dir_rec(dir_rec)?;
         if let Some(exact) = children.iter().find(|e| e.name == name) {
             return Ok(Some(exact.clone()));
@@ -379,8 +613,7 @@ impl MountedDriveFs {
             .find(|e| e.name.eq_ignore_ascii_case(name)))
     }
 
-    /// Reads bytes from NTFS record `rec_num` using cached extent runs when available
-    /// (releasing the metadata mutex before performing `BlockStore` I/O).
+    /// Reads bytes from record `rec_num` (NTFS cached extents or RemoteShare handle/path read).
     pub fn read_file_rec(
         &self,
         rec_num: u64,
@@ -394,23 +627,36 @@ impl MountedDriveFs {
         enum Plan {
             FastLayout(Arc<FileDataLayout>),
             SlowNtfsFallback,
+            SharePath(Arc<WblkClient>, String),
         }
 
         let plan = {
             let mut guard = self.backend.lock().unwrap();
-            let FsBackend::Ntfs(state) = &mut *guard else {
-                return Err("read_file_rec requires NTFS backend".to_string());
-            };
-            if let Some(layout) = state.extent_cache.get(&rec_num) {
-                Plan::FastLayout(Arc::clone(layout))
-            } else {
-                match build_file_layout(state, rec_num)? {
-                    Some(layout) => {
-                        let arc = Arc::new(layout);
-                        cache_extent(state, rec_num, Arc::clone(&arc));
-                        Plan::FastLayout(arc)
+            match &mut *guard {
+                FsBackend::Ntfs(state) => {
+                    if let Some(layout) = state.extent_cache.get(&rec_num) {
+                        Plan::FastLayout(Arc::clone(layout))
+                    } else {
+                        match build_file_layout(state, rec_num)? {
+                            Some(layout) => {
+                                let arc = Arc::new(layout);
+                                cache_extent(state, rec_num, Arc::clone(&arc));
+                                Plan::FastLayout(arc)
+                            }
+                            None => Plan::SlowNtfsFallback,
+                        }
                     }
-                    None => Plan::SlowNtfsFallback,
+                }
+                FsBackend::RemoteShare(state) => {
+                    let rel = state
+                        .id_to_path
+                        .get(&rec_num)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown share rec {rec_num}"))?;
+                    Plan::SharePath(Arc::clone(&state.client), rel)
+                }
+                FsBackend::RawImage { .. } => {
+                    return Err("read_file_rec requires NTFS or file-share backend".to_string());
                 }
             }
         };
@@ -424,38 +670,40 @@ impl MountedDriveFs {
                 };
                 read_ntfs_fallback(state, rec_num, offset, out)
             }
+            Plan::SharePath(client, rel) => client
+                .file_read_at_path(&rel, offset, out)
+                .map_err(|e| e.to_string()),
         }
     }
 
     pub fn stat_entry(&self, doc_id: &str) -> Result<FsEntry, String> {
-        if doc_id == self.root_doc_id() {
-            let root_rec = self.root_rec();
-            return Ok(FsEntry {
-                doc_id: doc_id.to_string(),
-                name: self.info.display_dir_name(),
-                is_dir: true,
-                size: 0,
-                modified_ms: 0,
-                rec_num: root_rec,
-                modified_secs: 0,
-                created_secs: 0,
-            });
-        }
-
-        {
-            let guard = self.backend.lock().unwrap();
-            match &*guard {
+        let share_ctx = {
+            let mut guard = self.backend.lock().unwrap();
+            match &mut *guard {
                 FsBackend::RawImage {
                     img_name,
                     info_bytes,
                 } => {
-                    if doc_id == format!("d:{}:raw", self.drive_id) {
+                    if doc_id == self.root_doc_id() {
+                        return Ok(FsEntry {
+                            doc_id: doc_id.to_string(),
+                            name: self.info.display_dir_name(),
+                            is_dir: true,
+                            size: 0,
+                            modified_ms: 0,
+                            writable: false,
+                            rec_num: 0,
+                            modified_secs: 0,
+                            created_secs: 0,
+                        });
+                    } else if doc_id == format!("d:{}:raw", self.drive_id) {
                         return Ok(FsEntry {
                             doc_id: doc_id.to_string(),
                             name: img_name.clone(),
                             is_dir: false,
                             size: self.info.total_bytes(),
                             modified_ms: 0,
+                            writable: false,
                             rec_num: 2,
                             modified_secs: 0,
                             created_secs: 0,
@@ -467,6 +715,7 @@ impl MountedDriveFs {
                             is_dir: false,
                             size: info_bytes.len() as u64,
                             modified_ms: 0,
+                            writable: false,
                             rec_num: 3,
                             modified_secs: 0,
                             created_secs: 0,
@@ -475,56 +724,93 @@ impl MountedDriveFs {
                         return Err(format!("unknown doc_id: {doc_id}"));
                     }
                 }
-                FsBackend::Ntfs(_) => {}
+                FsBackend::Ntfs(state) => {
+                    if doc_id == self.root_doc_id() {
+                        let root_rec = state.root_rec;
+                        drop(guard);
+                        return self.stat_rec(root_rec);
+                    }
+                    let rec = parse_ntfs_rec(self.drive_id, doc_id)?;
+                    drop(guard);
+                    return self.stat_rec(rec);
+                }
+                FsBackend::RemoteShare(state) => {
+                    let norm_rel = parse_share_rel(self.drive_id, doc_id)?;
+                    (Arc::clone(&state.client), state.writable, norm_rel)
+                }
             }
-        }
+        };
 
-        let rec = parse_ntfs_rec(self.drive_id, doc_id)?;
-        self.stat_rec(rec)
+        let (client, drive_writable, norm_rel) = share_ctx;
+        let meta = client.file_stat(&norm_rel).map_err(|e| e.to_string())?;
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err("backend mismatch".to_string());
+        };
+        let parent_rec = parent_rel(&norm_rel).map(|p| state.ensure_id(p, None));
+        let rec_num = state.ensure_id(&norm_rel, parent_rec);
+        Ok(self.share_meta_to_entry(rec_num, &norm_rel, None, meta, drive_writable))
     }
 
     pub fn list_dir(&self, doc_id: &str) -> Result<Vec<FsEntry>, String> {
-        let mut guard = self.backend.lock().unwrap();
-        match &mut *guard {
-            FsBackend::RawImage {
-                img_name,
-                info_bytes,
-            } => {
-                if doc_id != self.root_doc_id() {
-                    return Err(format!("not a directory: {doc_id}"));
+        let share_ctx = {
+            let mut guard = self.backend.lock().unwrap();
+            match &mut *guard {
+                FsBackend::RawImage {
+                    img_name,
+                    info_bytes,
+                } => {
+                    if doc_id != self.root_doc_id() {
+                        return Err(format!("not a directory: {doc_id}"));
+                    }
+                    return Ok(vec![
+                        FsEntry {
+                            doc_id: format!("d:{}:raw", self.drive_id),
+                            name: img_name.clone(),
+                            is_dir: false,
+                            size: self.info.total_bytes(),
+                            modified_ms: 0,
+                            writable: false,
+                            rec_num: 2,
+                            modified_secs: 0,
+                            created_secs: 0,
+                        },
+                        FsEntry {
+                            doc_id: format!("d:{}:info", self.drive_id),
+                            name: "INFO.txt".to_string(),
+                            is_dir: false,
+                            size: info_bytes.len() as u64,
+                            modified_ms: 0,
+                            writable: false,
+                            rec_num: 3,
+                            modified_secs: 0,
+                            created_secs: 0,
+                        },
+                    ]);
                 }
-                Ok(vec![
-                    FsEntry {
-                        doc_id: format!("d:{}:raw", self.drive_id),
-                        name: img_name.clone(),
-                        is_dir: false,
-                        size: self.info.total_bytes(),
-                        modified_ms: 0,
-                        rec_num: 2,
-                        modified_secs: 0,
-                        created_secs: 0,
-                    },
-                    FsEntry {
-                        doc_id: format!("d:{}:info", self.drive_id),
-                        name: "INFO.txt".to_string(),
-                        is_dir: false,
-                        size: info_bytes.len() as u64,
-                        modified_ms: 0,
-                        rec_num: 3,
-                        modified_secs: 0,
-                        created_secs: 0,
-                    },
-                ])
+                FsBackend::Ntfs(state) => {
+                    let dir_rec = if doc_id == self.root_doc_id() {
+                        state.root_rec
+                    } else {
+                        parse_ntfs_rec(self.drive_id, doc_id)?
+                    };
+                    return list_dir_rec_locked(
+                        self.drive_id,
+                        &self.info.display_dir_name(),
+                        state,
+                        dir_rec,
+                    );
+                }
+                FsBackend::RemoteShare(state) => {
+                    let norm_rel = parse_share_rel(self.drive_id, doc_id)?;
+                    let parent_rec = parent_rel(&norm_rel).map(|p| state.ensure_id(p, None));
+                    let dir_rec = state.ensure_id(&norm_rel, parent_rec);
+                    dir_rec
+                }
             }
-            FsBackend::Ntfs(state) => {
-                let dir_rec = if doc_id == self.root_doc_id() {
-                    state.root_rec
-                } else {
-                    parse_ntfs_rec(self.drive_id, doc_id)?
-                };
-                list_dir_rec_locked(self.drive_id, &self.info.display_dir_name(), state, dir_rec)
-            }
-        }
+        };
+
+        self.list_dir_rec(share_ctx)
     }
 
     pub fn read_file_chunk(
@@ -538,10 +824,14 @@ impl MountedDriveFs {
         }
         let capped = len.min(1024 * 1024);
 
-        let is_ntfs = {
-            let guard = self.backend.lock().unwrap();
-            match &*guard {
-                FsBackend::Ntfs(_) => true,
+        let backend_plan = {
+            let mut guard = self.backend.lock().unwrap();
+            match &mut *guard {
+                FsBackend::Ntfs(_) => None,
+                FsBackend::RemoteShare(state) => {
+                    let rel = parse_share_rel(self.drive_id, doc_id)?;
+                    Some((Arc::clone(&state.client), rel))
+                }
                 FsBackend::RawImage { info_bytes, .. } => {
                     if doc_id == format!("d:{}:raw", self.drive_id) {
                         let total = self.info.total_bytes();
@@ -568,15 +858,422 @@ impl MountedDriveFs {
             }
         };
 
-        if is_ntfs {
+        if let Some((client, rel)) = backend_plan {
+            let mut buf = vec![0u8; capped];
+            let got = client
+                .file_read_at_path(&rel, offset, &mut buf)
+                .map_err(|e| e.to_string())?;
+            buf.truncate(got);
+            Ok(buf)
+        } else {
             let rec = parse_ntfs_rec(self.drive_id, doc_id)?;
             let mut buf = vec![0u8; capped];
             let got = self.read_file_rec(rec, offset, &mut buf)?;
             buf.truncate(got);
             Ok(buf)
-        } else {
-            Ok(Vec::new())
         }
+    }
+
+    // ---------- File-Share Handle & Read/Write Operations ----------
+
+    fn share_client_and_writable(&self) -> Result<(Arc<WblkClient>, bool), ClientError> {
+        let guard = self.backend.lock().unwrap();
+        match &*guard {
+            FsBackend::RemoteShare(state) => Ok((Arc::clone(&state.client), state.writable)),
+            _ => Err(ClientError::ReadOnly),
+        }
+    }
+
+    fn share_meta_to_entry(
+        &self,
+        rec_num: u64,
+        norm_rel: &str,
+        override_name: Option<String>,
+        meta: FileMeta,
+        drive_writable: bool,
+    ) -> FsEntry {
+        let doc_id = if norm_rel.is_empty() {
+            format!("d:{}:root", self.drive_id)
+        } else {
+            format!("d:{}:p:{norm_rel}", self.drive_id)
+        };
+        let name = if let Some(n) = override_name {
+            n
+        } else if norm_rel.is_empty() {
+            self.info.display_dir_name()
+        } else {
+            norm_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(norm_rel)
+                .to_string()
+        };
+        let modified_secs = (meta.modified_ms.max(0) / 1000) as u32;
+        let created_secs = (meta.created_ms.max(0) / 1000) as u32;
+        FsEntry {
+            doc_id,
+            name,
+            is_dir: meta.is_dir(),
+            size: meta.size,
+            modified_ms: meta.modified_ms,
+            writable: drive_writable && meta.is_writable(),
+            rec_num,
+            modified_secs,
+            created_secs,
+        }
+    }
+
+    pub fn statfs(&self) -> Result<(u64, u64, u64), ClientError> {
+        let (client, _) = self.share_client_and_writable()?;
+        client.file_statfs()
+    }
+
+    pub fn open_file(
+        &self,
+        doc_id: &str,
+        read: bool,
+        write: bool,
+        create: bool,
+        truncate: bool,
+    ) -> Result<(u32, u64), ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if (write || create || truncate) && !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let rel = parse_share_rel(self.drive_id, doc_id)
+            .map_err(|_| ClientError::RemoteFile(FileStatus::InvalidPath))?;
+        let mut flags = 0u16;
+        if read || !write {
+            flags |= FILE_OPEN_READ;
+        }
+        if write {
+            flags |= FILE_OPEN_WRITE;
+        }
+        if create {
+            flags |= FILE_OPEN_CREATE;
+        }
+        if truncate {
+            flags |= FILE_OPEN_TRUNCATE;
+        }
+        let (handle, meta) = client.file_open(&rel, flags)?;
+        Ok((handle, meta.size))
+    }
+
+    pub fn close_file(&self, handle_id: u32) -> Result<(), ClientError> {
+        let (client, _) = self.share_client_and_writable()?;
+        client.file_close(handle_id)
+    }
+
+    pub fn read_handle(
+        &self,
+        handle_id: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ClientError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (client, _) = self.share_client_and_writable()?;
+        let capped = len.min(1024 * 1024);
+        let mut buf = vec![0u8; capped];
+        let got = client.file_read_handle(handle_id, offset, &mut buf)?;
+        buf.truncate(got);
+        Ok(buf)
+    }
+
+    pub fn write_handle(
+        &self,
+        handle_id: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64, ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        client.file_write_handle(handle_id, offset, data)
+    }
+
+    pub fn fsync_handle(&self, handle_id: u32) -> Result<(), ClientError> {
+        let (client, _) = self.share_client_and_writable()?;
+        let _ = client.file_fsync(handle_id)?;
+        Ok(())
+    }
+
+    pub fn truncate_handle(&self, handle_id: u32, new_size: u64) -> Result<u64, ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let meta = client.file_truncate_handle(handle_id, new_size)?;
+        Ok(meta.size)
+    }
+
+    pub fn create_file(&self, parent_doc_id: &str, name: &str) -> Result<FsEntry, ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(name)?;
+        let parent_rel = parse_share_rel(self.drive_id, parent_doc_id)
+            .map_err(|_| ClientError::RemoteFile(FileStatus::InvalidPath))?;
+        let child_rel = join_rel(&parent_rel, name);
+        if client.file_stat(&child_rel).is_ok() {
+            return Err(ClientError::RemoteFile(FileStatus::AlreadyExists));
+        }
+        let (h, meta) = client.file_open(
+            &child_rel,
+            FILE_OPEN_READ | FILE_OPEN_WRITE | FILE_OPEN_CREATE,
+        )?;
+        let _ = client.file_close(h);
+
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err(ClientError::RemoteIoError);
+        };
+        let parent_rec = state.ensure_id(&parent_rel, None);
+        let rec_num = state.ensure_id(&child_rel, Some(parent_rec));
+        Ok(self.share_meta_to_entry(rec_num, &child_rel, Some(name.to_string()), meta, writable))
+    }
+
+    pub fn mkdir(&self, parent_doc_id: &str, name: &str) -> Result<FsEntry, ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(name)?;
+        let parent_rel = parse_share_rel(self.drive_id, parent_doc_id)
+            .map_err(|_| ClientError::RemoteFile(FileStatus::InvalidPath))?;
+        let child_rel = join_rel(&parent_rel, name);
+        let meta = client.file_mkdir(&child_rel)?;
+
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err(ClientError::RemoteIoError);
+        };
+        let parent_rec = state.ensure_id(&parent_rel, None);
+        let rec_num = state.ensure_id(&child_rel, Some(parent_rec));
+        Ok(self.share_meta_to_entry(rec_num, &child_rel, Some(name.to_string()), meta, writable))
+    }
+
+    pub fn delete_entry(&self, doc_id: &str, recursive: bool) -> Result<(), ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let rel = parse_share_rel(self.drive_id, doc_id)
+            .map_err(|_| ClientError::RemoteFile(FileStatus::InvalidPath))?;
+        if rel.is_empty() {
+            return Err(ClientError::RemoteFile(FileStatus::PermissionDenied));
+        }
+        client.file_delete(&rel, recursive)?;
+        let mut guard = self.backend.lock().unwrap();
+        if let FsBackend::RemoteShare(state) = &mut *guard {
+            state.remove_rel(&rel);
+        }
+        Ok(())
+    }
+
+    pub fn rename_entry(&self, doc_id: &str, new_name: &str) -> Result<FsEntry, ClientError> {
+        let (client, writable) = self.share_client_and_writable()?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(new_name)?;
+        let old_rel = parse_share_rel(self.drive_id, doc_id)
+            .map_err(|_| ClientError::RemoteFile(FileStatus::InvalidPath))?;
+        if old_rel.is_empty() {
+            return Err(ClientError::RemoteFile(FileStatus::PermissionDenied));
+        }
+        let parent = parent_rel(&old_rel).unwrap_or("");
+        let new_rel = join_rel(parent, new_name);
+        let meta = client.file_rename(&old_rel, &new_rel)?;
+
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err(ClientError::RemoteIoError);
+        };
+        let parent_rec = state.ensure_id(parent, None);
+        state.rename_rel(&old_rel, &new_rel, parent_rec);
+        let rec_num = state.ensure_id(&new_rel, Some(parent_rec));
+        Ok(self.share_meta_to_entry(
+            rec_num,
+            &new_rel,
+            Some(new_name.to_string()),
+            meta,
+            writable,
+        ))
+    }
+
+    // ---------- rec_num RW Helpers (for macOS NFSv3 FileShare Mode) ----------
+
+    pub fn stat_rec_client(&self, rec_num: u64) -> Result<FsEntry, ClientError> {
+        let (client, writable, norm_rel) = {
+            let guard = self.backend.lock().unwrap();
+            let FsBackend::RemoteShare(state) = &*guard else {
+                return Err(ClientError::ReadOnly);
+            };
+            let rel = state
+                .id_to_path
+                .get(&rec_num)
+                .cloned()
+                .ok_or(ClientError::RemoteFile(FileStatus::NotFound))?;
+            (Arc::clone(&state.client), state.writable, rel)
+        };
+        let meta = client.file_stat(&norm_rel)?;
+        Ok(self.share_meta_to_entry(rec_num, &norm_rel, None, meta, writable))
+    }
+
+    pub fn write_file_rec(
+        &self,
+        rec_num: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<FsEntry, ClientError> {
+        let (client, writable, rel) = self.resolve_share_rec(rec_num)?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let _ = client.file_write_at_path(&rel, offset, data)?;
+        let meta = client.file_stat(&rel)?;
+        Ok(self.share_meta_to_entry(rec_num, &rel, None, meta, writable))
+    }
+
+    pub fn truncate_rec(&self, rec_num: u64, new_size: u64) -> Result<FsEntry, ClientError> {
+        let (client, writable, rel) = self.resolve_share_rec(rec_num)?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let meta = client.file_truncate_path(&rel, new_size)?;
+        Ok(self.share_meta_to_entry(rec_num, &rel, None, meta, writable))
+    }
+
+    pub fn create_in_dir_rec(
+        &self,
+        dir_rec: u64,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<FsEntry, ClientError> {
+        let (client, writable, dir_rel) = self.resolve_share_rec(dir_rec)?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(name)?;
+        let child_rel = join_rel(&dir_rel, name);
+        if exclusive && client.file_stat(&child_rel).is_ok() {
+            return Err(ClientError::RemoteFile(FileStatus::AlreadyExists));
+        }
+        let flags = FILE_OPEN_READ | FILE_OPEN_WRITE | FILE_OPEN_CREATE;
+        let (h, meta) = client.file_open(&child_rel, flags)?;
+        let _ = client.file_close(h);
+
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err(ClientError::RemoteIoError);
+        };
+        let rec_num = state.ensure_id(&child_rel, Some(dir_rec));
+        Ok(self.share_meta_to_entry(rec_num, &child_rel, Some(name.to_string()), meta, writable))
+    }
+
+    pub fn mkdir_in_dir_rec(&self, dir_rec: u64, name: &str) -> Result<FsEntry, ClientError> {
+        let (client, writable, dir_rel) = self.resolve_share_rec(dir_rec)?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(name)?;
+        let child_rel = join_rel(&dir_rel, name);
+        let meta = client.file_mkdir(&child_rel)?;
+
+        let mut guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &mut *guard else {
+            return Err(ClientError::RemoteIoError);
+        };
+        let rec_num = state.ensure_id(&child_rel, Some(dir_rec));
+        Ok(self.share_meta_to_entry(rec_num, &child_rel, Some(name.to_string()), meta, writable))
+    }
+
+    pub fn remove_in_dir_rec(
+        &self,
+        dir_rec: u64,
+        name: &str,
+        is_dir: bool,
+    ) -> Result<(), ClientError> {
+        let (client, writable, dir_rel) = self.resolve_share_rec(dir_rec)?;
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        validate_child_name(name)?;
+        let child_rel = join_rel(&dir_rel, name);
+        let meta = client.file_stat(&child_rel)?;
+        if is_dir && !meta.is_dir() {
+            return Err(ClientError::RemoteFile(FileStatus::NotDir));
+        }
+        if !is_dir && meta.is_dir() {
+            return Err(ClientError::RemoteFile(FileStatus::IsDir));
+        }
+        client.file_delete(&child_rel, false)?;
+        let mut guard = self.backend.lock().unwrap();
+        if let FsBackend::RemoteShare(state) = &mut *guard {
+            state.remove_rel(&child_rel);
+        }
+        Ok(())
+    }
+
+    pub fn rename_in_dir_rec(
+        &self,
+        from_dir: u64,
+        from_name: &str,
+        to_dir: u64,
+        to_name: &str,
+    ) -> Result<(), ClientError> {
+        validate_child_name(from_name)?;
+        validate_child_name(to_name)?;
+        let (client, writable, from_dir_rel, to_dir_rel) = {
+            let guard = self.backend.lock().unwrap();
+            let FsBackend::RemoteShare(state) = &*guard else {
+                return Err(ClientError::ReadOnly);
+            };
+            let f_rel = state
+                .id_to_path
+                .get(&from_dir)
+                .cloned()
+                .ok_or(ClientError::RemoteFile(FileStatus::NotFound))?;
+            let t_rel = state
+                .id_to_path
+                .get(&to_dir)
+                .cloned()
+                .ok_or(ClientError::RemoteFile(FileStatus::NotFound))?;
+            (Arc::clone(&state.client), state.writable, f_rel, t_rel)
+        };
+        if !writable {
+            return Err(ClientError::ReadOnly);
+        }
+        let old_rel = join_rel(&from_dir_rel, from_name);
+        let new_rel = join_rel(&to_dir_rel, to_name);
+        let _ = client.file_rename(&old_rel, &new_rel)?;
+
+        let mut guard = self.backend.lock().unwrap();
+        if let FsBackend::RemoteShare(state) = &mut *guard {
+            state.rename_rel(&old_rel, &new_rel, to_dir);
+        }
+        Ok(())
+    }
+
+    pub fn commit_rec(&self, rec_num: u64) -> Result<FsEntry, ClientError> {
+        self.stat_rec_client(rec_num)
+    }
+
+    fn resolve_share_rec(&self, rec_num: u64) -> Result<(Arc<WblkClient>, bool, String), ClientError> {
+        let guard = self.backend.lock().unwrap();
+        let FsBackend::RemoteShare(state) = &*guard else {
+            return Err(ClientError::ReadOnly);
+        };
+        let rel = state
+            .id_to_path
+            .get(&rec_num)
+            .cloned()
+            .ok_or(ClientError::RemoteFile(FileStatus::NotFound))?;
+        Ok((Arc::clone(&state.client), state.writable, rel))
     }
 }
 
@@ -623,6 +1320,7 @@ fn read_ntfs_entry(
         is_dir,
         size,
         modified_ms,
+        writable: false,
         rec_num,
         modified_secs,
         created_secs,
@@ -916,6 +1614,52 @@ pub fn detect_ntfs_partition_offset(store: &dyn BlockStore) -> Option<u64> {
     None
 }
 
+fn join_rel(parent: &str, name: &str) -> String {
+    let clean_name = name.trim_matches('/');
+    if parent.is_empty() {
+        clean_name.to_string()
+    } else if clean_name.is_empty() {
+        parent.to_string()
+    } else {
+        format!("{parent}/{clean_name}")
+    }
+}
+
+fn parent_rel(rel: &str) -> Option<&str> {
+    if rel.is_empty() {
+        None
+    } else {
+        match rel.rfind('/') {
+            Some(pos) => Some(&rel[..pos]),
+            None => Some(""),
+        }
+    }
+}
+
+fn validate_child_name(name: &str) -> Result<(), ClientError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(ClientError::RemoteFile(FileStatus::InvalidPath));
+    }
+    Ok(())
+}
+
+fn parse_share_rel(drive_id: u16, doc_id: &str) -> Result<String, String> {
+    if doc_id == format!("d:{drive_id}:root") {
+        return Ok(String::new());
+    }
+    let prefix = format!("d:{drive_id}:p:");
+    let rel = doc_id
+        .strip_prefix(&prefix)
+        .ok_or_else(|| format!("invalid share doc_id '{doc_id}' for drive {drive_id}"))?;
+    Ok(rel.trim_matches('/').to_string())
+}
+
 fn parse_ntfs_rec(drive_id: u16, doc_id: &str) -> Result<u64, String> {
     let prefix = format!("d:{drive_id}:rec:");
     let rest = doc_id
@@ -986,6 +1730,7 @@ mod tests {
                 total_blocks: total,
                 read_only: true,
                 o_direct: false,
+                file_mode: false,
                 capabilities: 1,
                 catalog: vec![],
                 session_fingerprint: "abcd".to_string(),

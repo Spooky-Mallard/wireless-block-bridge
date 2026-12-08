@@ -11,6 +11,7 @@ data class RemoteDriveInfo(
     val sizeGiB: Double,
     val writable: Boolean,
     val oDirect: Boolean,
+    val fileMode: Boolean = false,
 )
 
 data class ScanDrivesResult(
@@ -30,6 +31,8 @@ data class MountDriveResult(
     val fsType: String,
     val totalBytes: Long,
     val rootDocId: String,
+    val fileMode: Boolean = false,
+    val writable: Boolean = false,
 )
 
 data class MountedDriveSummary(
@@ -38,6 +41,8 @@ data class MountedDriveSummary(
     val fsType: String,
     val totalBytes: Long,
     val rootDocId: String,
+    val fileMode: Boolean = false,
+    val writable: Boolean = false,
 )
 
 data class FsEntryInfo(
@@ -46,6 +51,34 @@ data class FsEntryInfo(
     val isDir: Boolean,
     val size: Long,
     val modifiedMs: Long,
+    val writable: Boolean = false,
+)
+
+data class OpenFileResult(
+    val ok: Boolean,
+    val error: String?,
+    val handleId: Int,
+    val size: Long,
+)
+
+data class MutateEntryResult(
+    val ok: Boolean,
+    val error: String?,
+    val alreadyExists: Boolean,
+    val entry: FsEntryInfo?,
+)
+
+data class BasicOpResult(
+    val ok: Boolean,
+    val error: String?,
+)
+
+data class StatFsResult(
+    val ok: Boolean,
+    val error: String?,
+    val totalBytes: Long,
+    val freeBytes: Long,
+    val availBytes: Long,
 )
 
 data class BenchPhaseInfo(
@@ -112,6 +145,25 @@ object WblkNative {
     external fun nativeReadFileChunk(driveId: Int, docId: String, offset: Long, length: Int): ByteArray
     external fun nativeGetStats(driveId: Int): String
 
+    external fun nativeOpenFile(
+        driveId: Int,
+        docId: String,
+        read: Boolean,
+        write: Boolean,
+        create: Boolean,
+        truncate: Boolean,
+    ): String
+
+    external fun nativeCloseFile(driveId: Int, handleId: Int): Boolean
+    external fun nativeReadHandle(driveId: Int, handleId: Int, offset: Long, length: Int): ByteArray
+    external fun nativeWriteHandle(driveId: Int, handleId: Int, offset: Long, data: ByteArray, length: Int): Int
+    external fun nativeFsyncHandle(driveId: Int, handleId: Int): Boolean
+    external fun nativeCreateFile(driveId: Int, parentDocId: String, name: String): String
+    external fun nativeMkdir(driveId: Int, parentDocId: String, name: String): String
+    external fun nativeDeleteEntry(driveId: Int, docId: String, recursive: Boolean): String
+    external fun nativeRenameEntry(driveId: Int, docId: String, newName: String): String
+    external fun nativeStatFs(driveId: Int): String
+
     external fun nativeRunBenchmark(
         serverAddr: String,
         driveId: Int,
@@ -143,6 +195,7 @@ object WblkNative {
                         sizeGiB = d.optDouble("sizeGib", d.optDouble("sizeGiB", 0.0)),
                         writable = d.optBoolean("writable", false),
                         oDirect = d.optBoolean("oDirect", false),
+                        fileMode = d.optBoolean("fileMode", false),
                     )
                 )
             }
@@ -182,6 +235,8 @@ object WblkNative {
             fsType = obj.optString("fsType"),
             totalBytes = obj.optLong("totalBytes", 0L),
             rootDocId = obj.optString("rootDocId"),
+            fileMode = obj.optBoolean("fileMode", false),
+            writable = obj.optBoolean("writable", false),
         )
     } catch (t: Throwable) {
         MountDriveResult(
@@ -192,6 +247,8 @@ object WblkNative {
             fsType = "",
             totalBytes = 0L,
             rootDocId = "",
+            fileMode = false,
+            writable = false,
         )
     }
 
@@ -207,6 +264,8 @@ object WblkNative {
                         fsType = o.optString("fsType"),
                         totalBytes = o.optLong("totalBytes", 0L),
                         rootDocId = o.optString("rootDocId"),
+                        fileMode = o.optBoolean("fileMode", false),
+                        writable = o.optBoolean("writable", false),
                     )
                 )
             }
@@ -254,6 +313,82 @@ object WblkNative {
 
     fun readFileChunk(driveId: Int, docId: String, offset: Long, length: Int): ByteArray =
         nativeReadFileChunk(driveId, docId, offset, length)
+
+    fun openFile(
+        driveId: Int,
+        docId: String,
+        read: Boolean,
+        write: Boolean,
+        create: Boolean,
+        truncate: Boolean,
+    ): OpenFileResult = try {
+        val obj = JSONObject(nativeOpenFile(driveId, docId, read, write, create, truncate))
+        OpenFileResult(
+            ok = obj.optBoolean("ok", false),
+            error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
+            handleId = obj.optInt("handleId", 0),
+            size = obj.optLong("size", 0L),
+        )
+    } catch (t: Throwable) {
+        OpenFileResult(false, t.message ?: "openFile failed", 0, 0L)
+    }
+
+    fun closeFile(driveId: Int, handleId: Int): Boolean =
+        nativeCloseFile(driveId, handleId)
+
+    fun readHandle(driveId: Int, handleId: Int, offset: Long, length: Int): ByteArray =
+        nativeReadHandle(driveId, handleId, offset, length)
+
+    fun writeHandle(driveId: Int, handleId: Int, offset: Long, data: ByteArray, length: Int): Int =
+        nativeWriteHandle(driveId, handleId, offset, data, length)
+
+    fun fsyncHandle(driveId: Int, handleId: Int): Boolean =
+        nativeFsyncHandle(driveId, handleId)
+
+    fun createFile(driveId: Int, parentDocId: String, name: String): MutateEntryResult =
+        parseMutateResult(nativeCreateFile(driveId, parentDocId, name))
+
+    fun mkdir(driveId: Int, parentDocId: String, name: String): MutateEntryResult =
+        parseMutateResult(nativeMkdir(driveId, parentDocId, name))
+
+    fun deleteEntry(driveId: Int, docId: String, recursive: Boolean): BasicOpResult = try {
+        val obj = JSONObject(nativeDeleteEntry(driveId, docId, recursive))
+        BasicOpResult(
+            ok = obj.optBoolean("ok", false),
+            error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
+        )
+    } catch (t: Throwable) {
+        BasicOpResult(false, t.message ?: "delete failed")
+    }
+
+    fun renameEntry(driveId: Int, docId: String, newName: String): MutateEntryResult =
+        parseMutateResult(nativeRenameEntry(driveId, docId, newName))
+
+    fun statFs(driveId: Int): StatFsResult = try {
+        val obj = JSONObject(nativeStatFs(driveId))
+        StatFsResult(
+            ok = obj.optBoolean("ok", false),
+            error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
+            totalBytes = obj.optLong("totalBytes", 0L),
+            freeBytes = obj.optLong("freeBytes", 0L),
+            availBytes = obj.optLong("availBytes", 0L),
+        )
+    } catch (t: Throwable) {
+        StatFsResult(false, t.message ?: "statFs failed", 0L, 0L, 0L)
+    }
+
+    private fun parseMutateResult(rawJson: String): MutateEntryResult = try {
+        val obj = JSONObject(rawJson)
+        val e = obj.optJSONObject("entry")
+        MutateEntryResult(
+            ok = obj.optBoolean("ok", false),
+            error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
+            alreadyExists = obj.optBoolean("alreadyExists", false),
+            entry = e?.let { parseEntry(it) },
+        )
+    } catch (t: Throwable) {
+        MutateEntryResult(false, t.message ?: "parse failed", false, null)
+    }
 
     fun getStats(driveId: Int): DriveStatsInfo {
         val obj = JSONObject(nativeGetStats(driveId))
@@ -331,5 +466,6 @@ object WblkNative {
         isDir = e.optBoolean("isDir", false),
         size = e.optLong("size", 0L),
         modifiedMs = e.optLong("modifiedMs", 0L),
+        writable = e.optBoolean("writable", false),
     )
 }

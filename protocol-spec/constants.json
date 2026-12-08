@@ -30,16 +30,23 @@
     "NACK_BITMAP": 4,
     "WRITE_ACK": 5,
     "HANDSHAKE_INIT": 6,
-    "HANDSHAKE_RESP": 7
+    "HANDSHAKE_RESP": 7,
+    "FILE_REQ": 8,
+    "FILE_RESP": 9
   },
+  "file_data_chunk_size": 1344,
+  "file_max_batch_chunks": 64,
   "flags": {
     "END_OF_BLOCK": 1,
-    "SYNC_FLUSH": 2
+    "SYNC_FLUSH": 2,
+    "FILE_LAST": 1,
+    "FILE_ACK_REQ": 2
   },
   "capabilities": {
     "READ_ONLY": 1,
     "O_DIRECT_ACTIVE": 2,
-    "MULTI_DRIVE_CATALOG": 4
+    "MULTI_DRIVE_CATALOG": 4,
+    "FILE_MODE": 8
   },
   "write_ack_status": {
     "OK": 0,

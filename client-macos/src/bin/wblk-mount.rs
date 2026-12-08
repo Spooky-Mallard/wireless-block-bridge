@@ -5,6 +5,7 @@
 //! Supports mounting a single `--drive-id` or `--all-drives` under their original drive names.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
@@ -20,7 +21,8 @@ use wblk_client::known_servers::KnownServers;
 use wblk_client::nfs::{mount_macos_nfs, unmount_macos_nfs, ActiveNfsMode, NfsLoopbackServer, NfsMountMode};
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{
-    DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_FILE_MODE, DRIVE_FLAG_O_DIRECT,
+    DRIVE_FLAG_READ_ONLY,
 };
 use wblk_client::storage::{BlockStore, DriveInfo};
 
@@ -202,9 +204,15 @@ fn main() {
                 "RW"
             };
             let odirect = (d.flags & DRIVE_FLAG_O_DIRECT) != 0;
+            let file_mode = (d.flags & DRIVE_FLAG_FILE_MODE) != 0;
+            let backend = if file_mode {
+                "FILE-SHARE".to_string()
+            } else {
+                format!("O_DIRECT={odirect}")
+            };
             println!(
-                "  drive_id={} | {:<20} | {:>8.2} GiB ({} x {}B) | {} | O_DIRECT={}",
-                d.drive_id, d.label, gib, d.total_blocks, d.block_size, mode, odirect
+                "  drive_id={} | {:<20} | {:>8.2} GiB ({} x {}B) | {} | {}",
+                d.drive_id, d.label, gib, d.total_blocks, d.block_size, mode, backend
             );
         }
         return;
@@ -301,8 +309,17 @@ fn main() {
             };
 
             let info = client.info();
-            let store = wrap_store(client, cli.no_prefetch);
-            let nfs = match NfsLoopbackServer::start_with_mode(Arc::clone(&store), 0, cli.mode.into()) {
+            let (store, nfs_res): (Arc<dyn BlockStore>, io::Result<NfsLoopbackServer>) =
+                if info.file_mode {
+                    let s: Arc<dyn BlockStore> = Arc::clone(&client) as Arc<dyn BlockStore>;
+                    let n = NfsLoopbackServer::start_file_share(client, 0);
+                    (s, n)
+                } else {
+                    let s = wrap_store(client, cli.no_prefetch);
+                    let n = NfsLoopbackServer::start_with_mode(Arc::clone(&s), 0, cli.mode.into());
+                    (s, n)
+                };
+            let nfs = match nfs_res {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to start NFSv3 server for drive {}: {e}", info.drive_id);
@@ -338,7 +355,11 @@ fn main() {
                 info.label,
                 (info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
                 if eff_ro { "RO" } else { "RW" },
-                if active_mode == ActiveNfsMode::Ntfs { "Direct NTFS" } else { "Raw Image" },
+                match active_mode {
+                    ActiveNfsMode::FileShare => "File Share",
+                    ActiveNfsMode::Ntfs => "Direct NTFS",
+                    ActiveNfsMode::Raw => "Raw Image",
+                },
                 mp.display()
             );
             if active_mode == ActiveNfsMode::Raw {
@@ -354,8 +375,21 @@ fn main() {
             });
         }
     } else {
-        let store = wrap_store(first_client, cli.no_prefetch);
-        let nfs = match NfsLoopbackServer::start_with_mode(Arc::clone(&store), cli.port, cli.mode.into()) {
+        let (store, nfs_res): (Arc<dyn BlockStore>, io::Result<NfsLoopbackServer>) =
+            if first_info.file_mode {
+                let s: Arc<dyn BlockStore> = Arc::clone(&first_client) as Arc<dyn BlockStore>;
+                let n = NfsLoopbackServer::start_file_share(first_client, cli.port);
+                (s, n)
+            } else {
+                let s = wrap_store(first_client, cli.no_prefetch);
+                let n = NfsLoopbackServer::start_with_mode(
+                    Arc::clone(&s),
+                    cli.port,
+                    cli.mode.into(),
+                );
+                (s, n)
+            };
+        let nfs = match nfs_res {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("Failed to start NFSv3 loopback server: {e}");
@@ -392,10 +426,10 @@ fn main() {
             first_info.label,
             (first_info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
             if eff_ro { "RO" } else { "RW" },
-            if active_mode == ActiveNfsMode::Ntfs {
-                "Direct Userspace NTFS (zero Tuxera/diskimagesiod)"
-            } else {
-                "Hardened Raw Block Image"
+            match active_mode {
+                ActiveNfsMode::FileShare => "Server-Side File Share (Kernel ntfs3 safe RW)",
+                ActiveNfsMode::Ntfs => "Direct Userspace NTFS (zero Tuxera/diskimagesiod)",
+                ActiveNfsMode::Raw => "Hardened Raw Block Image",
             },
             !cli.no_prefetch
         );

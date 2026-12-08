@@ -31,6 +31,10 @@ struct Cli {
     #[arg(long = "test-image", value_name = "PATH")]
     test_image: Option<PathBuf>,
 
+    /// Mounted directory to expose in safe RW file mode (e.g. Linux kernel ntfs3 mount)
+    #[arg(long = "share", value_name = "PATH")]
+    shares: Vec<PathBuf>,
+
     /// Size in MiB when creating a new --test-image
     #[arg(long = "test-image-size-mb", default_value_t = 1024)]
     test_image_size_mb: u64,
@@ -106,9 +110,13 @@ fn main() {
         });
     }
 
+    for path in cli.shares {
+        targets.push(TargetSpec::Share { path, label: None });
+    }
+
     if targets.is_empty() {
         eprintln!(
-            "Error: specify at least one --device <PATH> or --test-image <PATH> (or pass --list-drives)."
+            "Error: specify at least one --device <PATH>, --share <DIR>, or --test-image <PATH> (or pass --list-drives)."
         );
         process::exit(2);
     }

@@ -1072,6 +1072,8 @@ fn main() {
             }
             MsgType::DataChunk
             | MsgType::WriteAck
+            | MsgType::FileReq
+            | MsgType::FileResp
             | MsgType::HandshakeInit
             | MsgType::HandshakeResp => {}
         }
