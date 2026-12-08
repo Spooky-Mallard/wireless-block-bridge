@@ -1,0 +1,214 @@
+# Wireless Block Bridge (`WBLK`) Protocol Specification — v1
+
+This document is the authoritative wire specification for **Wireless Block Bridge (`WBLK` v1)**, a raw UDP chunk-streaming block storage protocol with 1-RTT Ed25519/X25519 authentication, per-packet AES-256-GCM encryption, 256-packet sliding anti-replay protection, NACK-based Selective Repeat ARQ, and multi-drive catalog discovery.
+
+---
+
+## 1. Transport & Framing Constants
+
+| Parameter | Value | Rationale |
+|---|---|---|
+| Transport | Raw UDP (IPv4 / IPv6) | Zero TCP head-of-line blocking or retransmit timer stall |
+| Default Port | `9876` | Server bind port |
+| Endianness | **Little-Endian** | Native on both `x86_64` Linux and Apple Silicon macOS |
+| Magic Bytes | `b"WBLK"` (`0x57, 0x42, 0x4C, 0x4B`) | Fast frame validation |
+| Logical Block Size | `4,096` bytes | Matches Linux `O_DIRECT` alignment & macOS/NVMe 4K pages |
+| Chunks per Block | `3` | `1,368 B + 1,368 B + 1,360 B = 4,096 B` |
+| Max Chunk Plaintext | `1,368` bytes | Chunks 0 & 1 = `1,368 B`; Chunk 2 = `1,360 B` |
+| Header / AAD Size | `24` bytes | Unencrypted header authenticated as GCM AAD |
+| GCM Auth Tag Size | `16` bytes | AES-256-GCM integrity & authenticity |
+| Max UDP Payload | `1,408` bytes | `24 + 1368 + 16 = 1408 B` (64 B under 1500B IPv4 MTU, 44 B under IPv6 MTU; zero IP fragmentation) |
+| In-Flight Window | `128` blocks (`512 KiB`) | Max blocks requested per `READ_REQ` or covered by `NACK_BITMAP` |
+| Server TX RAM Ring | `256` blocks (`1 MiB`) | Stores recently served plaintext blocks for zero-SSD-I/O NACK retransmits |
+| Anti-Replay Window | `256` packets | Sliding bitmask tracking `pkt_counter` per direction |
+| Max Drives / Catalog | `16` drives | Advertised in encrypted `HANDSHAKE_RESP` (`drive_count <= 16`) |
+
+---
+
+## 2. Common 24-Byte Header / AAD
+
+Every datagram starts with a fixed **24-byte Little-Endian header**. For post-handshake encrypted frames (`0x01`–`0x05`), this 24-byte header is transmitted **in the clear** and passed directly as **Additional Authenticated Data (AAD)** into AES-256-GCM so any tampering with `msg_type`, `flags`, `chunk_idx`, `seq_id`, `lba`, or `pkt_counter` fails tag verification.
+
+```text
+ 0               1               2               3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                    magic = "WBLK" (0x4B4C4257 LE)             |  0..4
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|   msg_type    |     flags     |           chunk_idx           |  4..8
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                            seq_id                             |  8..12
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                             lba                               | 12..16
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      pkt_counter (low 32)                     | 16..20
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                      pkt_counter (high 32)                    | 20..24
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+### Field Definitions
+
+- **`magic` (`[u8; 4]`)**: Must equal `[0x57, 0x42, 0x4C, 0x4B]` (`"WBLK"`).
+- **`msg_type` (`u8`)**:
+  - `0x01` — `READ_REQ` (Client → Server)
+  - `0x02` — `DATA_CHUNK` (Server → Client)
+  - `0x03` — `WRITE_CHUNK` (Client → Server)
+  - `0x04` — `NACK_BITMAP` (Bidirectional)
+  - `0x05` — `WRITE_ACK` (Server → Client)
+  - `0x06` — `HANDSHAKE_INIT` (Client → Server)
+  - `0x07` — `HANDSHAKE_RESP` (Server → Client)
+- **`flags` (`u8`)**:
+  - `0x01` — `END_OF_BLOCK`: MUST be set when `chunk_idx == 2` in `DATA_CHUNK` and `WRITE_CHUNK`.
+  - `0x02` — `SYNC_FLUSH`: Optional on `WRITE_CHUNK` (`chunk_idx == 2`); asks server to issue `fdatasync()` after writing the block.
+- **`chunk_idx` (`u16`)**:
+  - `DATA_CHUNK` / `WRITE_CHUNK`: `0`, `1`, or `2`.
+  - `NACK_BITMAP`: `block_count` (`1..=128`).
+  - `HANDSHAKE_INIT`: requested `drive_id` (`0..16`, default `0`).
+  - `HANDSHAKE_RESP`: active `drive_id` bound to this session.
+  - Other message types: `0`.
+- **`seq_id` (`u32`)**: Monotonic per-block sequence ID (wrapping `u32`). On `NACK_BITMAP`, holds `base_seq_id`.
+- **`lba` (`u32`)**: 4,096-byte Logical Block Address (`0 .. total_blocks - 1`; supports up to 16 TiB per exported drive/partition).
+- **`pkt_counter` (`u64`)**: Strict monotonic per-direction packet counter.
+  - `0` is **strictly reserved** for `HANDSHAKE_INIT` (`0x06`) and `HANDSHAKE_RESP` (`0x07` body encryption).
+  - Post-handshake frames (`0x01`–`0x05`) MUST start at `1` and strictly increase (`1, 2, 3, ...`) for every encrypted packet transmitted (including NACK retransmissions).
+
+---
+
+## 3. Cryptographic Architecture
+
+### 3.1 Server Identity & Trust-On-First-Use (TOFU)
+- On first startup, `wblk-server` generates a persistent **Ed25519** signing keypair and writes the 32-byte private seed to `~/.config/wblk/server_ed25519.key` (directory mode `0700`, file mode `0600`).
+- On every startup, the server logs the **Base64-encoded 32-byte Ed25519 public key**.
+- The macOS client MUST pin this public key (via CLI/config or TOFU prompt on first connection) and verify the Ed25519 signature inside `HANDSHAKE_RESP` before accepting session keys or block data.
+
+### 3.2 1-RTT Key Exchange (`HANDSHAKE_INIT` → `HANDSHAKE_RESP`)
+
+#### Client → Server: `HANDSHAKE_INIT` (`0x06`, 72 bytes)
+| Offset | Size | Field | Description |
+|---|---|---|---|
+| `0` | `24` | `header` | `magic="WBLK"`, `msg_type=0x06`, `flags=0`, `chunk_idx=desired_drive_id`, `seq_id=0`, `lba=0`, `pkt_counter=0` |
+| `24` | `32` | `client_ephemeral_pk` | Client's fresh ephemeral **X25519** public key |
+| `56` | `16` | `client_nonce` | Fresh 128-bit CSPRNG nonce |
+
+#### Server Key Derivation (HKDF-SHA256)
+Upon receiving `HANDSHAKE_INIT`:
+1. Server generates an ephemeral **X25519** keypair `(server_ephemeral_sk, server_ephemeral_pk)`.
+2. Server computes `shared_secret = X25519(server_ephemeral_sk, client_ephemeral_pk)` and aborts if the output is the all-zero low-order point.
+3. Server constructs the exact **80-byte handshake transcript**:
+   ```text
+   transcript = client_ephemeral_pk (32B) || server_ephemeral_pk (32B) || client_nonce (16B)
+   ```
+4. Server signs `transcript` with its persistent Ed25519 identity private key:
+   ```text
+   ed25519_sig = Ed25519_Sign(server_identity_sk, transcript)  // 64 bytes
+   ```
+5. Server derives independent **directional** AES-256-GCM keys and 32-bit nonce prefixes using **HKDF-SHA256** (preventing cross-direction nonce reuse):
+   ```text
+   PRK = HKDF-SHA256-Extract(salt = client_nonce, ikm = shared_secret)
+
+   c2s_material (36B) = HKDF-SHA256-Expand(PRK, info = b"WBLK-v1-c2s" || transcript)
+     -> c2s_key (32B) || c2s_nonce_prefix (4B)
+
+   s2c_material (36B) = HKDF-SHA256-Expand(PRK, info = b"WBLK-v1-s2c" || transcript)
+     -> s2c_key (32B) || s2c_nonce_prefix (4B)
+
+   session_fingerprint (8B) = HKDF-SHA256-Expand(PRK, info = b"WBLK-v1-id" || transcript)
+   ```
+
+#### Server → Client: `HANDSHAKE_RESP` (`0x07`)
+| Offset | Size | Field | Description |
+|---|---|---|---|
+| `0` | `24` | `header` | `magic="WBLK"`, `msg_type=0x07`, `flags=0`, `chunk_idx=active_drive_id`, `seq_id=0`, `lba=0`, `pkt_counter=0` |
+| `24` | `32` | `server_ephemeral_pk` | Server's ephemeral X25519 public key |
+| `56` | `32` | `server_identity_pk` | Server's Ed25519 public key (must match client's pinned key) |
+| `88` | `64` | `ed25519_sig` | Ed25519 signature over `transcript` |
+| `152` | `N` | `enc_handshake_body` | AES-256-GCM encrypted `HandshakeBody` (`s2c_key`, `nonce = s2c_nonce_prefix || 0u64_le`, AAD = bytes `0..152`) |
+| `152+N` | `16` | `gcm_tag` | AES-256-GCM authentication tag |
+
+#### Plaintext `HandshakeBody` Layout (28 bytes + `drive_count * 48` bytes)
+| Offset | Size | Field | Description |
+|---|---|---|---|
+| `0` | `2` | `protocol_version` | `1` |
+| `2` | `2` | `max_window_blocks` | `128` |
+| `4` | `4` | `block_size` | `4096` |
+| `8` | `8` | `total_blocks` | Total 4KB blocks of the selected `active_drive_id` |
+| `16` | `2` | `chunks_per_block` | `3` |
+| `18` | `2` | `max_chunk_payload` | `1368` |
+| `20` | `4` | `capabilities` | Bit `0x01`: `READ_ONLY`; Bit `0x02`: `O_DIRECT_ACTIVE`; Bit `0x04`: `MULTI_DRIVE_CATALOG` |
+| `24` | `2` | `drive_count` | Number of `DriveCatalogEntry` items (`1..=16`) |
+| `26` | `2` | `active_drive_id` | Active drive index for this session |
+| `28..` | `48 * drive_count` | `drives[]` | Catalog of all exported drives/partitions |
+
+Each `DriveCatalogEntry` (`48` bytes):
+- `0..2`   `drive_id`: `u16`
+- `2..4`   `flags`: `u16` (`0x01 = READ_ONLY`, `0x02 = O_DIRECT_ACTIVE`)
+- `4..8`   `block_size`: `u32` (`4096`)
+- `8..16`  `total_blocks`: `u64`
+- `16`     `label_len`: `u8` (`0..=31`)
+- `17..48` `label`: `[u8; 31]` (UTF-8 partition/volume label, zero-padded, e.g. `"Sage's Cradle"`, `"Sage Cradle 2"`)
+
+### 3.3 Per-Packet AES-256-GCM Framing & Nonce Construction
+For every frame with `msg_type` in `0x01..=0x05`:
+```text
+nonce (12 bytes) = nonce_prefix (4 bytes) || pkt_counter.to_le_bytes() (8 bytes)
+```
+- Client → Server frames use `c2s_key` and `c2s_nonce_prefix`.
+- Server → Client frames use `s2c_key` and `s2c_nonce_prefix`.
+- Wire layout:
+  ```text
+  [ 24-byte Header (AAD) ] [ AES-256-GCM Ciphertext (M bytes) ] [ 16-byte GCM Tag ]
+  ```
+- Decryption verifies the 16-byte GCM tag over `ciphertext` and the 24-byte `header` AAD. Any bit flip or truncation fails authentication and is silently dropped.
+
+### 3.4 256-Packet Sliding Anti-Replay Window
+Each session maintains `highest_counter: u64` and `bitmap: [u64; 4]` (256 bits) for incoming `pkt_counter`:
+1. Reject if `pkt_counter == 0`.
+2. Reject if `highest_counter >= 256` and `pkt_counter <= highest_counter - 256` (stale packet outside 256-packet window).
+3. If `pkt_counter <= highest_counter`, let `delta = (highest_counter - pkt_counter) as usize` (`0..256`); reject if bit `delta` is already `1` (replay).
+4. **Critical Security Invariant:** Do **NOT** update `highest_counter` or `bitmap` until **after** AES-256-GCM authentication succeeds. An attacker sending a forged packet with `pkt_counter = u64::MAX` MUST NOT advance the anti-replay window.
+
+---
+
+## 4. Data & Control Payloads (Inside AES-256-GCM Ciphertext)
+
+### `0x01` — `READ_REQ` (Client → Server)
+Plaintext payload (4 bytes; 0 bytes allowed as legacy single-block read `block_count = 1`):
+- `0..2` `block_count`: `u16` (`1..=128`)
+- `2..4` `reserved`: `u16` (`0`)
+
+Requests blocks `[lba .. lba + block_count)` assigned sequence IDs `[seq_id .. seq_id.wrapping_add(block_count))`.
+
+### `0x02` — `DATA_CHUNK` (Server → Client)
+Plaintext payload is the raw slice of the 4,096-byte logical block at `lba`:
+- `chunk_idx == 0`: bytes `[0..1368]` (`1,368 B`), `flags = 0x00`
+- `chunk_idx == 1`: bytes `[1368..2736]` (`1,368 B`), `flags = 0x00`
+- `chunk_idx == 2`: bytes `[2736..4096]` (`1,360 B`), `flags = 0x01` (`END_OF_BLOCK`)
+
+### `0x03` — `WRITE_CHUNK` (Client → Server)
+Plaintext payload is the raw slice of the 4,096-byte logical block to write at `lba`:
+- Same chunk offsets and lengths (`1368 / 1368 / 1360`).
+- Server validates `chunk_idx <= 2` and decrypted payload length equals the expected slice length for `chunk_idx`.
+- Once all 3 chunks (`0b111`) for `(seq_id, lba)` arrive and decrypt cleanly, the server writes the 4,096-byte aligned buffer via `O_DIRECT` `pwrite` (plus `fdatasync` if `SYNC_FLUSH` `0x02` was set on chunk 2) and replies with `WRITE_ACK`.
+
+### `0x04` — `NACK_BITMAP` (Bidirectional)
+Header sets `chunk_idx = block_count` (`1..=128`) and `seq_id = base_seq_id`.
+Plaintext payload length: `ceil((block_count * 3) / 8)` bytes (1 to 48 bytes).
+Bit indexing for block offset `b` (`0 <= b < block_count`) and chunk `c` (`0 <= c < 3`):
+```text
+bit_index = b * 3 + c
+byte_idx  = bit_index / 8
+bit_mask  = 1 << (bit_index % 8)
+```
+- If bit == `1`, chunk `c` of block `seq_id = base_seq_id.wrapping_add(b)` was missed/dropped and MUST be retransmitted (re-encrypted with a fresh monotonic `pkt_counter`).
+- Server fulfills read NACKs from its 256-block plaintext `TxRingBuffer` in RAM without hitting the SSD unless evicted (`ring_miss`).
+- Server emits a `NACK_BITMAP` (`block_count = 1`) toward the client if `WRITE_CHUNK` `chunk_idx == 2` (`END_OF_BLOCK`) arrives while chunks `0` or `1` are missing in the `WriteReassembler`.
+
+### `0x05` — `WRITE_ACK` (Server → Client)
+Plaintext payload (4 bytes):
+- `0` `status`: `u8`:
+  - `0x00` — `OK`
+  - `0x01` — `OUT_OF_RANGE` (`lba >= total_blocks`)
+  - `0x02` — `IO_ERROR`
+  - `0x03` — `READ_ONLY`
+- `1..4` `reserved`: `[u8; 3]` (`[0, 0, 0]`)

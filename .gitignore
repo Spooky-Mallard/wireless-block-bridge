@@ -1,0 +1,18 @@
+# Rust build artifacts
+target/
+server-linux/target/
+**/*.rs.bk
+
+# Test disk images and private identity keys
+*.img
+*.raw
+*.key
+server_ed25519.key
+
+# OS / Editor artifacts
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

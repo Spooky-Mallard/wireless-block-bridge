@@ -1,0 +1,629 @@
+//! Core WBLK server loop: handles 1-RTT handshakes, batched `recvmmsg`/`sendmmsg`,
+//! `O_DIRECT` disk reads/writes, 256-block RAM ring NACK recovery, and live metrics.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
+
+use crate::crypto::{server_process_handshake, IdentityKey, OpenError, SessionCrypto};
+use crate::metrics::{MetricsSnapshot, ServerMetrics};
+use crate::net::{RecvBatch, SendBatch, UdpBatchSocket};
+use crate::protocol::{
+    chunk_range, decode_read_req, encode_write_ack, DriveCatalogEntry, HandshakeBody, Header,
+    MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_MULTI_DRIVE_CATALOG, CAP_O_DIRECT_ACTIVE,
+    CAP_READ_ONLY, CHUNKS_PER_BLOCK, CHUNK0_SIZE, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    FLAG_END_OF_BLOCK, HANDSHAKE_INIT_SIZE, MAX_DRIVES, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
+    PROTOCOL_VERSION,
+};
+use crate::ring::{TxRingBuffer, WriteChunkOutcome, WriteReassembler};
+use crate::storage::{
+    load_disk_labels, resolve_drive_label, AlignedBlock, BlockDevice, ExportedDrive,
+};
+
+const MAX_SESSIONS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub enum TargetSpec {
+    Device {
+        path: PathBuf,
+        label: Option<String>,
+    },
+    TestImage {
+        path: PathBuf,
+        size_mb: u64,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind_addr: SocketAddr,
+    pub targets: Vec<TargetSpec>,
+    pub identity_key_path: PathBuf,
+    pub read_only: bool,
+    pub allow_mounted: bool,
+    pub allow_buffered_fallback: bool,
+    pub metrics_interval_ms: u64,
+    pub quiet: bool,
+}
+
+struct ClientSession {
+    drive_id: usize,
+    crypto: SessionCrypto,
+    tx_ring: TxRingBuffer,
+    write_reassembler: WriteReassembler,
+    last_seen: Instant,
+}
+
+/// Runs the block server until `shutdown` becomes `true`.
+pub fn run_server(
+    config: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    shared_metrics: Option<Arc<Mutex<MetricsSnapshot>>>,
+    ready_tx: Option<mpsc::Sender<SocketAddr>>,
+) -> Result<(), String> {
+    if config.targets.is_empty() {
+        return Err("no targets configured (pass --device or --test-image)".to_string());
+    }
+    if config.targets.len() > MAX_DRIVES {
+        return Err(format!(
+            "too many targets: {} (max {})",
+            config.targets.len(),
+            MAX_DRIVES
+        ));
+    }
+
+    let identity = IdentityKey::load_or_generate(&config.identity_key_path)
+        .map_err(|e| format!("failed to load identity key: {e}"))?;
+
+    let labels = load_disk_labels();
+    let mut drives: Vec<ExportedDrive> = Vec::with_capacity(config.targets.len());
+    for (idx, spec) in config.targets.iter().enumerate() {
+        let (device, label) = match spec {
+            TargetSpec::Device { path, label } => {
+                let dev = BlockDevice::open_device(
+                    path,
+                    config.read_only,
+                    config.allow_mounted,
+                    config.allow_buffered_fallback,
+                )
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+                let resolved = label
+                    .clone()
+                    .unwrap_or_else(|| resolve_drive_label(path, &labels));
+                (dev, resolved)
+            }
+            TargetSpec::TestImage {
+                path,
+                size_mb,
+                label,
+            } => {
+                let dev = BlockDevice::create_or_open_test_image(
+                    path,
+                    *size_mb,
+                    config.read_only,
+                    config.allow_buffered_fallback,
+                )
+                .map_err(|e| format!("failed to open test image {}: {e}", path.display()))?;
+                let resolved = label.clone().unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("test-image")
+                        .to_string()
+                });
+                (dev, resolved)
+            }
+        };
+        drives.push(ExportedDrive {
+            drive_id: idx as u16,
+            label,
+            device,
+        });
+    }
+
+    let sock = UdpBatchSocket::bind(config.bind_addr)
+        .map_err(|e| format!("failed to bind UDP {}: {e}", config.bind_addr))?;
+    let bound_addr = sock.local_addr();
+
+    if !config.quiet {
+        print_startup_banner(&identity, &sock, bound_addr, &drives);
+    }
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(bound_addr);
+    }
+
+    let catalog: Vec<DriveCatalogEntry> = drives
+        .iter()
+        .map(|d| {
+            let mut flags = 0u16;
+            if d.device.is_read_only() {
+                flags |= DRIVE_FLAG_READ_ONLY;
+            }
+            if d.device.is_o_direct() {
+                flags |= DRIVE_FLAG_O_DIRECT;
+            }
+            DriveCatalogEntry {
+                drive_id: d.drive_id,
+                flags,
+                block_size: BLOCK_SIZE as u32,
+                total_blocks: d.device.total_blocks(),
+                label: d.label.clone(),
+            }
+        })
+        .collect();
+
+    let mut sessions: HashMap<SocketAddr, ClientSession> = HashMap::new();
+    let mut recv_batch = RecvBatch::new();
+    let mut send_batch = SendBatch::new();
+    let mut metrics = ServerMetrics::new();
+    let mut fallback_block = AlignedBlock::zeroed();
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let count = recv_batch
+            .recv(&sock)
+            .map_err(|e| format!("recvmmsg error: {e}"))?;
+
+        for i in 0..count {
+            let Some((peer, pkt)) = recv_batch.packet_mut(i) else {
+                continue;
+            };
+            if pkt.len() < crate::protocol::HEADER_SIZE {
+                continue;
+            }
+            let Ok(hdr) = Header::parse(pkt) else {
+                continue;
+            };
+
+            if hdr.msg_type == MsgType::HandshakeInit {
+                if pkt.len() != HANDSHAKE_INIT_SIZE {
+                    continue;
+                }
+                let active_id = if (hdr.chunk_idx as usize) < drives.len() {
+                    hdr.chunk_idx as usize
+                } else {
+                    0
+                };
+                let active_drive = &drives[active_id];
+                let mut caps = CAP_MULTI_DRIVE_CATALOG;
+                if active_drive.device.is_read_only() {
+                    caps |= CAP_READ_ONLY;
+                }
+                if active_drive.device.is_o_direct() {
+                    caps |= CAP_O_DIRECT_ACTIVE;
+                }
+
+                let body = HandshakeBody {
+                    protocol_version: PROTOCOL_VERSION,
+                    max_window_blocks: MAX_WINDOW_BLOCKS as u16,
+                    block_size: BLOCK_SIZE as u32,
+                    total_blocks: active_drive.device.total_blocks(),
+                    chunks_per_block: CHUNKS_PER_BLOCK as u16,
+                    max_chunk_payload: CHUNK0_SIZE as u16,
+                    capabilities: caps,
+                    active_drive_id: active_drive.drive_id,
+                    drives: catalog.clone(),
+                };
+
+                match server_process_handshake(pkt, &identity, active_drive.drive_id, &body) {
+                    Ok((resp_bytes, crypto)) => {
+                        let fp = crypto.fingerprint_hex();
+                        if !sessions.contains_key(&peer) && sessions.len() >= MAX_SESSIONS {
+                            if let Some(oldest_addr) = sessions
+                                .iter()
+                                .min_by_key(|(_, s)| s.last_seen)
+                                .map(|(a, _)| *a)
+                            {
+                                sessions.remove(&oldest_addr);
+                            }
+                        }
+                        sessions.insert(
+                            peer,
+                            ClientSession {
+                                drive_id: active_id,
+                                crypto,
+                                tx_ring: TxRingBuffer::new(),
+                                write_reassembler: WriteReassembler::new(),
+                                last_seen: Instant::now(),
+                            },
+                        );
+                        metrics.total.active_sessions = sessions.len();
+                        metrics.total.active_fingerprint = fp.clone();
+                        if !config.quiet {
+                            println!(
+                                "[WBLK] Session established with {peer} -> drive_id={} ({}) KeyFP={fp}",
+                                active_drive.drive_id, active_drive.label
+                            );
+                        }
+                        if send_batch.enqueue_copy(&sock, peer, &resp_bytes).is_err() {
+                            metrics.total.auth_failures += 1;
+                        }
+                    }
+                    Err(_) => {
+                        metrics.total.auth_failures += 1;
+                    }
+                }
+                continue;
+            }
+
+            let Some(sess) = sessions.get_mut(&peer) else {
+                metrics.total.auth_failures += 1;
+                continue;
+            };
+
+            let (dec_hdr, plaintext) = match sess.crypto.open_frame_in_place(pkt) {
+                Ok(v) => v,
+                Err(OpenError::Replay) => {
+                    metrics.total.replays_dropped += 1;
+                    continue;
+                }
+                Err(OpenError::AuthFailed) | Err(OpenError::Protocol) => {
+                    metrics.total.auth_failures += 1;
+                    continue;
+                }
+            };
+
+            sess.last_seen = Instant::now();
+            let drive = &drives[sess.drive_id];
+
+            match dec_hdr.msg_type {
+                MsgType::ReadReq => {
+                    let Ok(block_count) = decode_read_req(plaintext) else {
+                        continue;
+                    };
+                    handle_read_req(
+                        &sock,
+                        &mut send_batch,
+                        peer,
+                        sess,
+                        drive,
+                        dec_hdr.seq_id,
+                        dec_hdr.lba,
+                        block_count,
+                        &mut metrics.total,
+                    );
+                }
+                MsgType::NackBitmap => {
+                    let Ok(bm) = NackBitmap::from_bytes(dec_hdr.chunk_idx, plaintext) else {
+                        continue;
+                    };
+                    handle_nack_bitmap(
+                        &sock,
+                        &mut send_batch,
+                        peer,
+                        sess,
+                        drive,
+                        dec_hdr.seq_id,
+                        dec_hdr.lba,
+                        &bm,
+                        &mut fallback_block,
+                        &mut metrics.total,
+                    );
+                }
+                MsgType::WriteChunk => {
+                    handle_write_chunk(
+                        &sock,
+                        &mut send_batch,
+                        peer,
+                        sess,
+                        drive,
+                        &dec_hdr,
+                        plaintext,
+                        &mut metrics.total,
+                    );
+                }
+                MsgType::DataChunk
+                | MsgType::WriteAck
+                | MsgType::HandshakeInit
+                | MsgType::HandshakeResp => {}
+            }
+        }
+
+        let _ = send_batch.flush(&sock);
+
+        if let Some(ref shared) = shared_metrics {
+            if let Ok(mut guard) = shared.lock() {
+                *guard = metrics.total.clone();
+            }
+        }
+        if !config.quiet {
+            metrics.maybe_print(config.metrics_interval_ms);
+        }
+    }
+
+    if let Some(ref shared) = shared_metrics {
+        if let Ok(mut guard) = shared.lock() {
+            *guard = metrics.total.clone();
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_read_req(
+    sock: &UdpBatchSocket,
+    send_batch: &mut SendBatch,
+    peer: SocketAddr,
+    sess: &mut ClientSession,
+    drive: &ExportedDrive,
+    base_seq: u32,
+    base_lba: u32,
+    block_count: u16,
+    stats: &mut MetricsSnapshot,
+) {
+    let total_blocks = drive.device.total_blocks();
+    for b in 0..block_count {
+        let Some(lba) = base_lba.checked_add(b as u32) else {
+            break;
+        };
+        if (lba as u64) >= total_blocks {
+            break;
+        }
+        let seq = base_seq.wrapping_add(b as u32);
+        {
+            let slot_buf = sess.tx_ring.prepare_slot(seq, lba);
+            if drive.device.read_block(lba, slot_buf).is_err() {
+                break;
+            }
+            sess.tx_ring.commit(seq, lba);
+        }
+        let Some(slot) = sess.tx_ring.get(seq) else {
+            continue;
+        };
+
+        stats.bytes_read += BLOCK_SIZE as u64;
+        stats.blocks_read += 1;
+
+        for c in 0..(CHUNKS_PER_BLOCK as u16) {
+            let Ok((off, len)) = chunk_range(c) else {
+                continue;
+            };
+            let flags = if c == (CHUNKS_PER_BLOCK as u16 - 1) {
+                FLAG_END_OF_BLOCK
+            } else {
+                0
+            };
+            let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) else {
+                return;
+            };
+            let Ok(pkt_len) = sess.crypto.seal_frame_into(
+                MsgType::DataChunk,
+                flags,
+                c,
+                seq,
+                lba,
+                &slot.block.data[off..off + len],
+                &mut out_buf[..MAX_UDP_PAYLOAD],
+            ) else {
+                return;
+            };
+            send_batch.commit_slot(slot_idx, pkt_len);
+            stats.data_chunks_sent += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_nack_bitmap(
+    sock: &UdpBatchSocket,
+    send_batch: &mut SendBatch,
+    peer: SocketAddr,
+    sess: &mut ClientSession,
+    drive: &ExportedDrive,
+    base_seq: u32,
+    base_lba: u32,
+    bm: &NackBitmap,
+    fallback_block: &mut AlignedBlock,
+    stats: &mut MetricsSnapshot,
+) {
+    let total_blocks = drive.device.total_blocks();
+    let mut cached_fallback_seq: Option<u32> = None;
+
+    bm.for_each_missing(|b, c| {
+        let target_seq = base_seq.wrapping_add(b as u32);
+        let Ok((off, len)) = chunk_range(c) else {
+            return;
+        };
+        let flags = if c == (CHUNKS_PER_BLOCK as u16 - 1) {
+            FLAG_END_OF_BLOCK
+        } else {
+            0
+        };
+
+        let (target_lba, slice) = if let Some(slot) = sess.tx_ring.get(target_seq) {
+            (slot.lba, &slot.block.data[off..off + len])
+        } else {
+            stats.ring_misses += 1;
+            let Some(lba) = base_lba.checked_add(b as u32) else {
+                return;
+            };
+            if (lba as u64) >= total_blocks {
+                return;
+            }
+            if cached_fallback_seq != Some(target_seq) {
+                if drive.device.read_block(lba, fallback_block).is_err() {
+                    return;
+                }
+                cached_fallback_seq = Some(target_seq);
+            }
+            (lba, &fallback_block.data[off..off + len])
+        };
+
+        let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) else {
+            return;
+        };
+        let Ok(pkt_len) = sess.crypto.seal_frame_into(
+            MsgType::DataChunk,
+            flags,
+            c,
+            target_seq,
+            target_lba,
+            slice,
+            &mut out_buf[..MAX_UDP_PAYLOAD],
+        ) else {
+            return;
+        };
+        send_batch.commit_slot(slot_idx, pkt_len);
+        stats.nack_retransmits += 1;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_write_chunk(
+    sock: &UdpBatchSocket,
+    send_batch: &mut SendBatch,
+    peer: SocketAddr,
+    sess: &mut ClientSession,
+    drive: &ExportedDrive,
+    hdr: &Header,
+    plaintext: &[u8],
+    stats: &mut MetricsSnapshot,
+) {
+    if drive.device.is_read_only() {
+        send_write_ack(
+            sock,
+            send_batch,
+            peer,
+            &mut sess.crypto,
+            hdr.seq_id,
+            hdr.lba,
+            WriteAckStatus::ReadOnly,
+        );
+        return;
+    }
+
+    if (hdr.lba as u64) >= drive.device.total_blocks() {
+        send_write_ack(
+            sock,
+            send_batch,
+            peer,
+            &mut sess.crypto,
+            hdr.seq_id,
+            hdr.lba,
+            WriteAckStatus::OutOfRange,
+        );
+        return;
+    }
+
+    match sess
+        .write_reassembler
+        .insert_chunk(hdr.seq_id, hdr.lba, hdr.chunk_idx, hdr.flags, plaintext)
+    {
+        WriteChunkOutcome::Pending | WriteChunkOutcome::InvalidChunkLen => {}
+        WriteChunkOutcome::MissingChunks(bm) => {
+            if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) {
+                if let Ok(len) = sess.crypto.seal_frame_into(
+                    MsgType::NackBitmap,
+                    0,
+                    bm.block_count,
+                    hdr.seq_id,
+                    hdr.lba,
+                    bm.as_slice(),
+                    &mut out_buf[..MAX_UDP_PAYLOAD],
+                ) {
+                    send_batch.commit_slot(slot_idx, len);
+                }
+            }
+        }
+        WriteChunkOutcome::Complete { lba, sync_flush } => {
+            let status = if let Some(blk) = sess.write_reassembler.block_for_commit(hdr.seq_id) {
+                match drive.device.write_block(lba, blk) {
+                    Ok(()) => {
+                        if sync_flush {
+                            if drive.device.flush().is_err() {
+                                WriteAckStatus::IoError
+                            } else {
+                                stats.bytes_written += BLOCK_SIZE as u64;
+                                stats.blocks_written += 1;
+                                WriteAckStatus::Ok
+                            }
+                        } else {
+                            stats.bytes_written += BLOCK_SIZE as u64;
+                            stats.blocks_written += 1;
+                            WriteAckStatus::Ok
+                        }
+                    }
+                    Err(_) => WriteAckStatus::IoError,
+                }
+            } else {
+                WriteAckStatus::IoError
+            };
+            sess.write_reassembler.clear_slot(hdr.seq_id);
+            send_write_ack(
+                sock,
+                send_batch,
+                peer,
+                &mut sess.crypto,
+                hdr.seq_id,
+                lba,
+                status,
+            );
+        }
+    }
+}
+
+fn send_write_ack(
+    sock: &UdpBatchSocket,
+    send_batch: &mut SendBatch,
+    peer: SocketAddr,
+    crypto: &mut SessionCrypto,
+    seq_id: u32,
+    lba: u32,
+    status: WriteAckStatus,
+) {
+    let payload = encode_write_ack(status);
+    if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) {
+        if let Ok(len) = crypto.seal_frame_into(
+            MsgType::WriteAck,
+            0,
+            0,
+            seq_id,
+            lba,
+            &payload,
+            &mut out_buf[..MAX_UDP_PAYLOAD],
+        ) {
+            send_batch.commit_slot(slot_idx, len);
+        }
+    }
+}
+
+fn print_startup_banner(
+    identity: &IdentityKey,
+    sock: &UdpBatchSocket,
+    bound_addr: SocketAddr,
+    drives: &[ExportedDrive],
+) {
+    let buf_rep = sock.buf_report();
+    println!("============================================================");
+    println!(" Wireless Block Bridge Server (WBLK v{PROTOCOL_VERSION})");
+    println!("============================================================");
+    println!(" Listen UDP   : {bound_addr}");
+    println!(" Identity Key : {}", identity.path().display());
+    println!(" Pin PubKey   : {}", identity.public_key_base64());
+    println!(
+        " UDP Buffers  : rx={} MiB, tx={} MiB (target 16 MiB)",
+        buf_rep.rcvbuf_bytes / (1024 * 1024),
+        buf_rep.sndbuf_bytes / (1024 * 1024)
+    );
+    if buf_rep.rcvbuf_bytes < 16 * 1024 * 1024 || buf_rep.sndbuf_bytes < 16 * 1024 * 1024 {
+        println!("   [Hint] Kernel clamped UDP socket buffers. Run: sudo ./scripts/setup_net.sh --persist");
+    }
+    println!(" Exported Drives:");
+    for d in drives {
+        let gib = (d.device.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "   drive_id={} | {:<18} | {} | {:.2} GiB ({} x 4KB) | {} | O_DIRECT={}",
+            d.drive_id,
+            d.label,
+            d.device.path().display(),
+            gib,
+            d.device.total_blocks(),
+            if d.device.is_read_only() { "RO" } else { "RW" },
+            d.device.is_o_direct(),
+        );
+    }
+    println!("============================================================");
+}

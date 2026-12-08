@@ -1,0 +1,53 @@
+{
+  "protocol_name": "WBLK",
+  "protocol_version": 1,
+  "magic_ascii": "WBLK",
+  "magic_bytes": [87, 66, 76, 75],
+  "default_port": 9876,
+  "endianness": "little",
+  "block_size": 4096,
+  "chunks_per_block": 3,
+  "chunk_sizes": [1368, 1368, 1360],
+  "chunk_offsets": [0, 1368, 2736],
+  "header_size": 24,
+  "gcm_tag_size": 16,
+  "gcm_nonce_size": 12,
+  "nonce_prefix_size": 4,
+  "max_udp_payload": 1408,
+  "max_window_blocks": 128,
+  "server_tx_ring_blocks": 256,
+  "anti_replay_window_packets": 256,
+  "max_nack_bitmap_bytes": 48,
+  "max_drives": 16,
+  "drive_entry_size": 48,
+  "handshake_body_fixed_size": 28,
+  "msg_types": {
+    "READ_REQ": 1,
+    "DATA_CHUNK": 2,
+    "WRITE_CHUNK": 3,
+    "NACK_BITMAP": 4,
+    "WRITE_ACK": 5,
+    "HANDSHAKE_INIT": 6,
+    "HANDSHAKE_RESP": 7
+  },
+  "flags": {
+    "END_OF_BLOCK": 1,
+    "SYNC_FLUSH": 2
+  },
+  "capabilities": {
+    "READ_ONLY": 1,
+    "O_DIRECT_ACTIVE": 2,
+    "MULTI_DRIVE_CATALOG": 4
+  },
+  "write_ack_status": {
+    "OK": 0,
+    "OUT_OF_RANGE": 1,
+    "IO_ERROR": 2,
+    "READ_ONLY": 3
+  },
+  "hkdf_labels": {
+    "c2s": "WBLK-v1-c2s",
+    "s2c": "WBLK-v1-s2c",
+    "session_id": "WBLK-v1-id"
+  }
+}
