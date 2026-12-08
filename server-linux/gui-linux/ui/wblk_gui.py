@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 APP_ID = "dev.spookymallard.WirelessBlockBridge"
 PREFS_PATH = Path.home() / ".config" / "wblk" / "gui_state.ini"
@@ -143,9 +144,10 @@ def set_pill(lbl: Gtk.Label, text: str, tone: str) -> None:
 
 
 def make_metric_tile(title: str, value: str, tone_cls: str = "") -> tuple[Gtk.Box, Gtk.Label, Gtk.Label]:
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     box.add_css_class("wblk-elevated")
     box.set_hexpand(True)
+    box.set_valign(Gtk.Align.START)
 
     cap = Gtk.Label(label=title.upper(), xalign=0.0)
     cap.add_css_class("wblk-caption")
@@ -176,11 +178,35 @@ def clear_container(box: Gtk.Widget) -> None:
         box.remove(child)
 
 
+def make_page_scroll() -> tuple[Gtk.ScrolledWindow, Gtk.Box]:
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+    clamp = Adw.Clamp(maximum_size=1080, tightening_threshold=720)
+    page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    page.set_margin_start(16)
+    page.set_margin_end(16)
+    page.set_margin_top(14)
+    page.set_margin_bottom(18)
+    page.set_valign(Gtk.Align.START)
+
+    clamp.set_child(page)
+    scroll.set_child(clamp)
+    return scroll, page
+
+
+def make_wrapping_lbl(text: str, css_class: str) -> Gtk.Label:
+    lbl = Gtk.Label(label=text, xalign=0.0, wrap=True)
+    lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    lbl.add_css_class(css_class)
+    return lbl
+
+
 class WblkWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, initial_info: dict[str, Any]):
         super().__init__(application=app, title="Wireless Block Bridge")
-        self.set_default_size(1200, 760)
-        self.set_size_request(960, 620)
+        self.set_default_size(1060, 700)
+        self.set_size_request(540, 460)
         self.connect("close-request", self.on_close_request)
 
         self.info = initial_info
@@ -194,7 +220,6 @@ class WblkWindow(Adw.ApplicationWindow):
         self.local_drives: list[dict[str, Any]] = initial_info.get("drives", [])
         self.known_servers: list[dict[str, str]] = initial_info.get("known_servers", [])
 
-        # Per-drive user export selection map (path -> bool)
         self.selected_drives: dict[str, bool] = {
             d["path"]: bool(d.get("default_selected", False)) for d in self.local_drives
         }
@@ -204,8 +229,8 @@ class WblkWindow(Adw.ApplicationWindow):
         self.remote_probe: dict[str, Any] | None = None
         self.bench_window_blocks = 64
         self.bench_transfer_mib = 16
-        self.host_mode = "devices"  # or "image"
-        self.log_entries: list[tuple[str, str, str, str]] = []  # ts, src, lvl, msg
+        self.host_mode = "devices"
+        self.log_entries: deque[tuple[str, str, str, str]] = deque(maxlen=1500)
         self.log_filter_src = "All"
 
         self.toast_overlay = Adw.ToastOverlay()
@@ -215,24 +240,44 @@ class WblkWindow(Adw.ApplicationWindow):
         self.toast_overlay.set_child(toolbar_view)
 
         header = Adw.HeaderBar()
+        self.sidebar_toggle = Gtk.ToggleButton(icon_name="sidebar-show-symbolic")
+        self.sidebar_toggle.set_tooltip_text("Toggle Sidebar")
+        header.pack_start(self.sidebar_toggle)
+
         header.set_title_widget(Gtk.Label(label="Wireless Block Bridge"))
         self.header_pill = make_pill("STANDBY", "muted")
-        header.pack_start(self.header_pill)
+        header.pack_end(self.header_pill)
         toolbar_view.add_top_bar(header)
 
-        root_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        root_split.add_css_class("wblk-canvas")
-        toolbar_view.set_content(root_split)
+        self.split_view = Adw.OverlaySplitView()
+        self.split_view.add_css_class("wblk-canvas")
+        self.split_view.set_min_sidebar_width(210)
+        self.split_view.set_max_sidebar_width(236)
+        self.split_view.set_sidebar_width_fraction(0.24)
+        self.split_view.set_enable_hide_gesture(True)
+        self.split_view.set_enable_show_gesture(True)
+        self.sidebar_toggle.bind_property(
+            "active",
+            self.split_view,
+            "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        toolbar_view.set_content(self.split_view)
+
+        # Collapse sidebar automatically on narrower windows (< 820sp)
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 820sp"))
+        bp.add_setter(self.split_view, "collapsed", True)
+        self.add_breakpoint(bp)
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(140)
+        self.stack.set_transition_duration(120)
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
 
         sidebar = self._build_sidebar()
-        root_split.append(sidebar)
-        root_split.append(self.stack)
+        self.split_view.set_sidebar(sidebar)
+        self.split_view.set_content(self.stack)
 
         self.stack.add_named(self._build_drives_page(), "drives")
         self.stack.add_named(self._build_host_page(), "host")
@@ -253,7 +298,6 @@ class WblkWindow(Adw.ApplicationWindow):
         else:
             self._append_log("System", "warn", "wblk-server binary not found")
 
-        # Keyboard shortcut Ctrl+Shift+N -> Setup Wizard
         key_ctrl = Gtk.ShortcutController()
         key_ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
         key_ctrl.add_shortcut(
@@ -264,32 +308,30 @@ class WblkWindow(Adw.ApplicationWindow):
         )
         self.add_controller(key_ctrl)
 
-        # Auto-open setup wizard on first launch
         if self.prefs.get("initialized") != "true" and not self.known_servers:
             GLib.idle_add(self.open_setup_wizard)
 
     # ------------------------------------------------------------------ Sidebar
     def _build_sidebar(self) -> Gtk.Box:
-        sb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        sb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         sb.add_css_class("wblk-sidebar")
-        sb.set_size_request(248, -1)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        inner.set_margin_start(14)
-        inner.set_margin_end(14)
-        inner.set_margin_top(16)
-        inner.set_margin_bottom(16)
+
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        inner.set_margin_start(12)
+        inner.set_margin_end(12)
+        inner.set_margin_top(14)
+        inner.set_margin_bottom(14)
         inner.set_vexpand(True)
         sb.append(inner)
 
-        # Brand block
         brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         icon_path = find_icon_path()
         if icon_path:
             img = Gtk.Image.new_from_file(str(icon_path))
-            img.set_pixel_size(34)
+            img.set_pixel_size(30)
         else:
             img = Gtk.Image.new_from_icon_name("drive-harddisk-symbolic")
-            img.set_pixel_size(32)
+            img.set_pixel_size(28)
         brand.append(img)
 
         titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
@@ -306,7 +348,7 @@ class WblkWindow(Adw.ApplicationWindow):
 
         sec_lbl = Gtk.Label(label="CONSOLE", xalign=0.0)
         sec_lbl.add_css_class("wblk-caption")
-        sec_lbl.set_margin_top(12)
+        sec_lbl.set_margin_top(8)
         inner.append(sec_lbl)
 
         self.nav_list = Gtk.ListBox()
@@ -324,9 +366,9 @@ class WblkWindow(Adw.ApplicationWindow):
         for key, title, icon_name in tabs:
             row = Gtk.ListBoxRow()
             row._tab_key = key  # type: ignore[attr-defined]
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
             ico = Gtk.Image.new_from_icon_name(icon_name)
-            ico.set_pixel_size(16)
+            ico.set_pixel_size(15)
             lbl = Gtk.Label(label=title, xalign=0.0)
             lbl.add_css_class("wblk-body")
             hbox.append(ico)
@@ -342,13 +384,13 @@ class WblkWindow(Adw.ApplicationWindow):
         spacer.set_vexpand(True)
         inner.append(spacer)
 
-        # Bottom status box
-        status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         status_card.add_css_class("wblk-elevated")
         self.sidebar_pill = make_pill("STANDBY", "muted")
         self.sidebar_endpoint = Gtk.Label(label=f"LAN {self.lan_ip}", xalign=0.0)
         self.sidebar_endpoint.add_css_class("mono")
         self.sidebar_endpoint.add_css_class("wblk-secondary")
+        self.sidebar_endpoint.set_ellipsize(Pango.EllipsizeMode.END)
         status_card.append(self.sidebar_pill)
         status_card.append(self.sidebar_endpoint)
         inner.append(status_card)
@@ -369,98 +411,97 @@ class WblkWindow(Adw.ApplicationWindow):
     def _on_nav_selected(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is not None and hasattr(row, "_tab_key"):
             self.stack.set_visible_child_name(row._tab_key)  # type: ignore[attr-defined]
+            if self.split_view.get_collapsed():
+                self.split_view.set_show_sidebar(False)
 
     # ------------------------------------------------------------------ Host Page
     def _build_host_page(self) -> Gtk.ScrolledWindow:
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-        page.set_margin_top(20)
-        page.set_margin_bottom(24)
-        scroll.set_child(page)
+        scroll, page = make_page_scroll()
 
         h1 = Gtk.Label(label="Host Server & Local Drives", xalign=0.0)
         h1.add_css_class("wblk-title")
-        sub = Gtk.Label(
-            label="Expose this HP Pavilion's unmounted local SSD/HDD partitions or a sparse image over encrypted UDP.",
-            xalign=0.0,
+        sub = make_wrapping_lbl(
+            "Expose unmounted local SSD/HDD partitions or a sparse image over encrypted UDP.",
+            "wblk-subtitle",
         )
-        sub.add_css_class("wblk-subtitle")
         page.append(h1)
         page.append(sub)
 
-        # Endpoint Banner Card
-        self.host_banner_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        # Endpoint Banner Card (wraps cleanly on narrow windows)
+        self.host_banner_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.host_banner_card.add_css_class("wblk-card")
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.host_banner_card.set_valign(Gtk.Align.START)
+
+        banner_wrap = Adw.WrapBox(child_spacing=12, line_spacing=8)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         left.set_hexpand(True)
         cap = Gtk.Label(label="LINUX HOST ENDPOINT", xalign=0.0)
         cap.add_css_class("wblk-caption")
-        ep_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        ep_wrap = Adw.WrapBox(child_spacing=10, line_spacing=6)
         self.host_ep_label = Gtk.Label(label=f"{self.lan_ip}:{self.prefs['host_port']}", xalign=0.0)
         self.host_ep_label.add_css_class("mono")
         self.host_ep_label.add_css_class("wblk-title")
         self.host_ep_label.set_selectable(True)
         self.host_status_pill = make_pill("STOPPED • AES-256-GCM", "muted")
-        ep_row.append(self.host_ep_label)
-        ep_row.append(self.host_status_pill)
+        ep_wrap.append(self.host_ep_label)
+        ep_wrap.append(self.host_status_pill)
         left.append(cap)
-        left.append(ep_row)
-        self.host_banner_card.append(left)
+        left.append(ep_wrap)
+        banner_wrap.append(left)
 
-        btn_scan = Gtk.Button(label="Scan Local Drives")
+        btn_group = Adw.WrapBox(child_spacing=8, line_spacing=6)
+        btn_group.set_valign(Gtk.Align.CENTER)
+
+        btn_scan = Gtk.Button(label="Scan Drives")
         btn_scan.add_css_class("wblk-btn-secondary")
-        btn_scan.set_valign(Gtk.Align.CENTER)
         btn_scan.connect("clicked", lambda *_: self.action_rescan_drives())
 
         btn_copy_cmd = Gtk.Button(label="Copy Client Cmd")
         btn_copy_cmd.add_css_class("wblk-btn-secondary")
-        btn_copy_cmd.set_valign(Gtk.Align.CENTER)
         btn_copy_cmd.connect("clicked", lambda *_: self.action_copy_client_cmd())
 
         self.host_toggle_btn = Gtk.Button(label="Start Server")
         self.host_toggle_btn.add_css_class("wblk-btn-primary")
-        self.host_toggle_btn.set_valign(Gtk.Align.CENTER)
         self.host_toggle_btn.connect("clicked", lambda *_: self.action_toggle_server())
 
-        self.host_banner_card.append(btn_scan)
-        self.host_banner_card.append(btn_copy_cmd)
-        self.host_banner_card.append(self.host_toggle_btn)
+        btn_group.append(btn_scan)
+        btn_group.append(btn_copy_cmd)
+        btn_group.append(self.host_toggle_btn)
+        banner_wrap.append(btn_group)
+
+        self.host_banner_card.append(banner_wrap)
         page.append(self.host_banner_card)
 
         # Config & Network Card
-        cfg_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        cfg_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         cfg_card.add_css_class("wblk-card")
+        cfg_card.set_valign(Gtk.Align.START)
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+        cfg_wrap = Adw.WrapBox(child_spacing=16, line_spacing=8)
 
-        # Port
-        col_port = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        col_port = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         lbl_port = Gtk.Label(label="UDP PORT", xalign=0.0)
         lbl_port.add_css_class("wblk-caption")
         self.host_port_entry = Gtk.Entry()
         self.host_port_entry.add_css_class("wblk-entry")
         self.host_port_entry.add_css_class("mono")
         self.host_port_entry.set_text(self.prefs["host_port"])
-        self.host_port_entry.set_width_chars(7)
+        self.host_port_entry.set_width_chars(6)
         self.host_port_entry.connect("changed", lambda *_: self._on_port_changed())
         col_port.append(lbl_port)
         col_port.append(self.host_port_entry)
-        top_row.append(col_port)
+        cfg_wrap.append(col_port)
 
-        # Target Mode
-        col_mode = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        col_mode = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         lbl_mode = Gtk.Label(label="EXPORT TARGET", xalign=0.0)
         lbl_mode.add_css_class("wblk-caption")
         mode_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         mode_seg.add_css_class("linked")
-        self.mode_btn_devs = Gtk.ToggleButton(label="Local Unmounted Drives")
+        self.mode_btn_devs = Gtk.ToggleButton(label="Local Drives")
         self.mode_btn_devs.add_css_class("wblk-seg-btn")
         self.mode_btn_devs.set_active(True)
-        self.mode_btn_img = Gtk.ToggleButton(label="Sparse Test Image")
+        self.mode_btn_img = Gtk.ToggleButton(label="Test Image")
         self.mode_btn_img.add_css_class("wblk-seg-btn")
         self.mode_btn_img.set_group(self.mode_btn_devs)
         self.mode_btn_devs.connect("toggled", lambda b: self._set_host_mode("devices") if b.get_active() else None)
@@ -469,13 +510,12 @@ class WblkWindow(Adw.ApplicationWindow):
         mode_seg.append(self.mode_btn_img)
         col_mode.append(lbl_mode)
         col_mode.append(mode_seg)
-        top_row.append(col_mode)
+        cfg_wrap.append(col_mode)
 
-        # Read-only switch
-        col_ro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        lbl_ro = Gtk.Label(label="WRITE PROTECTION", xalign=0.0)
+        col_ro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        lbl_ro = Gtk.Label(label="ACCESS", xalign=0.0)
         lbl_ro.add_css_class("wblk-caption")
-        ro_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ro_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ro_box.set_valign(Gtk.Align.CENTER)
         self.host_ro_switch = Gtk.Switch()
         self.host_ro_switch.set_active(True)
@@ -487,17 +527,12 @@ class WblkWindow(Adw.ApplicationWindow):
         ro_box.append(ro_txt)
         col_ro.append(lbl_ro)
         col_ro.append(ro_box)
-        top_row.append(col_ro)
+        cfg_wrap.append(col_ro)
 
-        flex = Gtk.Box()
-        flex.set_hexpand(True)
-        top_row.append(flex)
-
-        # Kernel UDP buffers
-        col_net = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-        lbl_net = Gtk.Label(label="KERNEL UDP BUFFERS", xalign=0.0)
+        col_net = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        lbl_net = Gtk.Label(label="UDP BUFFERS", xalign=0.0)
         lbl_net.add_css_class("wblk-caption")
-        net_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        net_row = Adw.WrapBox(child_spacing=6, line_spacing=4)
         self.net_buf_pill = make_pill("Checking...", "muted")
         self.net_tune_btn = Gtk.Button(label="Tune 16 MB")
         self.net_tune_btn.add_css_class("wblk-btn-secondary")
@@ -510,13 +545,12 @@ class WblkWindow(Adw.ApplicationWindow):
         net_row.append(btn_net_chk)
         col_net.append(lbl_net)
         col_net.append(net_row)
-        top_row.append(col_net)
-        cfg_card.append(top_row)
+        cfg_wrap.append(col_net)
+        cfg_card.append(cfg_wrap)
 
-        # Sparse test image row (shown only when Sparse Test Image selected)
-        self.img_config_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.img_config_box = Adw.WrapBox(child_spacing=12, line_spacing=6)
         self.img_config_box.set_visible(False)
-        img_col1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        img_col1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         img_col1.set_hexpand(True)
         lbl_ip = Gtk.Label(label="SPARSE IMAGE PATH (ROOTLESS)", xalign=0.0)
         lbl_ip.add_css_class("wblk-caption")
@@ -524,17 +558,18 @@ class WblkWindow(Adw.ApplicationWindow):
         self.test_img_entry.add_css_class("wblk-entry")
         self.test_img_entry.add_css_class("mono")
         self.test_img_entry.set_text(str(Path.home() / ".local" / "share" / "wblk" / "test-1gb.img"))
+        self.test_img_entry.set_width_chars(30)
         img_col1.append(lbl_ip)
         img_col1.append(self.test_img_entry)
 
-        img_col2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        img_col2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         lbl_sz = Gtk.Label(label="SIZE (MIB)", xalign=0.0)
         lbl_sz.add_css_class("wblk-caption")
         self.test_img_size_entry = Gtk.Entry()
         self.test_img_size_entry.add_css_class("wblk-entry")
         self.test_img_size_entry.add_css_class("mono")
         self.test_img_size_entry.set_text("1024")
-        self.test_img_size_entry.set_width_chars(8)
+        self.test_img_size_entry.set_width_chars(7)
         img_col2.append(lbl_sz)
         img_col2.append(self.test_img_size_entry)
 
@@ -543,41 +578,57 @@ class WblkWindow(Adw.ApplicationWindow):
         cfg_card.append(self.img_config_box)
         page.append(cfg_card)
 
-        # Live telemetry strip (visible when hosting)
-        self.host_live_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        # Live telemetry card (responsive 2..4 column FlowBox)
+        self.host_live_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.host_live_card.add_css_class("wblk-card-accent")
         self.host_live_card.set_visible(False)
-        t1, self.hl_read_val, _ = make_metric_tile("READ THROUGHPUT", "0.00 MB/s", "accent")
-        t2, self.hl_write_val, _ = make_metric_tile("WRITE THROUGHPUT", "0.00 MB/s", "success")
-        t3, self.hl_nack_val, _ = make_metric_tile("NACK RETRANSMITS", "0 (0.00%)", "")
-        t4, self.hl_sess_val, self.hl_sess_sub = make_metric_tile("ACTIVE SESSIONS", "0", "success")
+        self.host_live_card.set_valign(Gtk.Align.START)
+
+        live_flow = Gtk.FlowBox()
+        live_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        live_flow.set_homogeneous(True)
+        live_flow.set_min_children_per_line(2)
+        live_flow.set_max_children_per_line(4)
+        live_flow.set_column_spacing(8)
+        live_flow.set_row_spacing(8)
+
+        t1, self.hl_read_val, _ = make_metric_tile("READ SPEED", "0.00 MB/s", "accent")
+        t2, self.hl_write_val, _ = make_metric_tile("WRITE SPEED", "0.00 MB/s", "success")
+        t3, self.hl_nack_val, _ = make_metric_tile("NACK RETX", "0 (0.00%)", "")
+        t4, self.hl_sess_val, self.hl_sess_sub = make_metric_tile("SESSIONS", "0", "success")
         for tile in (t1, t2, t3, t4):
-            self.host_live_card.append(tile)
+            live_flow.append(tile)
+            fc = tile.get_parent()
+            if fc:
+                fc.set_focusable(False)
+        self.host_live_card.append(live_flow)
         page.append(self.host_live_card)
 
-        # Drives inventory header
-        inv_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        inv_lbl = Gtk.Label(label="Local Drives Inventory (MountGuard Protected)", xalign=0.0)
+        # Drives inventory header (wraps cleanly on narrow windows)
+        inv_hdr = Adw.WrapBox(child_spacing=10, line_spacing=6)
+        inv_left = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        inv_left.set_hexpand(True)
+        inv_lbl = Gtk.Label(label="Local Drives (MountGuard)", xalign=0.0)
         inv_lbl.add_css_class("wblk-subhead")
         self.inv_count_lbl = Gtk.Label(label="", xalign=0.0)
         self.inv_count_lbl.add_css_class("wblk-secondary")
-        inv_spacer = Gtk.Box()
-        inv_spacer.set_hexpand(True)
-        self.show_small_chk = Gtk.CheckButton(label="Show small/system partitions (< 1 GiB)")
+        inv_left.append(inv_lbl)
+        inv_left.append(self.inv_count_lbl)
+
+        self.show_small_chk = Gtk.CheckButton(label="Show < 1 GiB partitions")
         self.show_small_chk.connect("toggled", lambda *_: self._refresh_local_drive_cards())
-        inv_hdr.append(inv_lbl)
-        inv_hdr.append(self.inv_count_lbl)
-        inv_hdr.append(inv_spacer)
+        inv_hdr.append(inv_left)
         inv_hdr.append(self.show_small_chk)
         page.append(inv_hdr)
 
         self.local_drives_flow = Gtk.FlowBox()
         self.local_drives_flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.local_drives_flow.set_homogeneous(True)
-        self.local_drives_flow.set_min_children_per_line(2)
+        self.local_drives_flow.set_min_children_per_line(1)
         self.local_drives_flow.set_max_children_per_line(2)
-        self.local_drives_flow.set_column_spacing(14)
-        self.local_drives_flow.set_row_spacing(14)
+        self.local_drives_flow.set_column_spacing(10)
+        self.local_drives_flow.set_row_spacing(10)
+        self.local_drives_flow.set_valign(Gtk.Align.START)
         page.append(self.local_drives_flow)
 
         return scroll
@@ -601,7 +652,7 @@ class WblkWindow(Adw.ApplicationWindow):
             for d in self.local_drives
             if self.selected_drives.get(d["path"], False) and not d.get("protected_reason")
         )
-        self.inv_count_lbl.set_label(f"({sel_count} selected for export)")
+        self.inv_count_lbl.set_label(f"({sel_count} selected)")
 
         for d in self.local_drives:
             path = d["path"]
@@ -610,24 +661,26 @@ class WblkWindow(Adw.ApplicationWindow):
                 continue
 
             is_safe = d.get("protected_reason") is None
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             card.add_css_class("wblk-card-accent" if (is_safe and selected) else "wblk-card")
+            card.set_valign(Gtk.Align.START)
 
             row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             name = Gtk.Label(label=d["label"], xalign=0.0)
             name.add_css_class("wblk-subhead")
             name.set_hexpand(True)
             name.set_ellipsize(Pango.EllipsizeMode.END)
-            pill = make_pill("SAFE (unmounted)" if is_safe else "PROTECTED", "success" if is_safe else "danger")
+            pill = make_pill("SAFE" if is_safe else "PROTECTED", "success" if is_safe else "danger")
             row1.append(name)
             row1.append(pill)
             card.append(row1)
 
-            row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             p_lbl = Gtk.Label(label=path, xalign=0.0)
             p_lbl.add_css_class("mono")
             p_lbl.add_css_class("wblk-body")
             p_lbl.add_css_class("accent")
+            p_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             dot1 = Gtk.Label(label="•")
             dot1.add_css_class("wblk-secondary")
             sz_lbl = Gtk.Label(label=format_bytes(int(d["size_bytes"])))
@@ -635,7 +688,7 @@ class WblkWindow(Adw.ApplicationWindow):
             sz_lbl.add_css_class("wblk-body")
             dot2 = Gtk.Label(label="•")
             dot2.add_css_class("wblk-secondary")
-            kind_lbl = Gtk.Label(label="Partition" if d.get("is_partition") else "Whole Disk")
+            kind_lbl = Gtk.Label(label="Part" if d.get("is_partition") else "Disk")
             kind_lbl.add_css_class("wblk-secondary")
             row2.append(p_lbl)
             row2.append(dot1)
@@ -664,7 +717,7 @@ class WblkWindow(Adw.ApplicationWindow):
                 sw.set_sensitive(not is_running)
                 sw.set_valign(Gtk.Align.CENTER)
                 sw.connect("notify::active", self._on_drive_switch_toggled, path)
-                lbl_inc = Gtk.Label(label="Include in export", xalign=0.0)
+                lbl_inc = Gtk.Label(label="Export", xalign=0.0)
                 lbl_inc.add_css_class("wblk-body")
                 lbl_inc.set_hexpand(True)
 
@@ -682,6 +735,7 @@ class WblkWindow(Adw.ApplicationWindow):
             fb_child = card.get_parent()
             if fb_child is not None:
                 fb_child.set_focusable(False)
+                fb_child.set_valign(Gtk.Align.START)
 
     def _on_drive_switch_toggled(self, sw: Gtk.Switch, _pspec: Any, path: str) -> None:
         self.selected_drives[path] = sw.get_active()
@@ -689,47 +743,40 @@ class WblkWindow(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------------ Remote Drives Page
     def _build_drives_page(self) -> Gtk.ScrolledWindow:
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-        page.set_margin_top(20)
-        page.set_margin_bottom(24)
-        scroll.set_child(page)
+        scroll, page = make_page_scroll()
 
         h1 = Gtk.Label(label="Remote Drives (WBLK Client)", xalign=0.0)
         h1.add_css_class("wblk-title")
-        sub = Gtk.Label(
-            label="Connect to another WBLK host (such as your MacBook running wblk-server-mac) to inspect its encrypted drive catalog.",
-            xalign=0.0,
+        sub = make_wrapping_lbl(
+            "Connect to another WBLK host (such as your MacBook running wblk-server-mac) to inspect its drive catalog.",
+            "wblk-subtitle",
         )
-        sub.add_css_class("wblk-subtitle")
         page.append(h1)
         page.append(sub)
 
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        bar.add_css_class("wblk-card")
+        bar_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        bar_card.add_css_class("wblk-card")
+        bar_card.set_valign(Gtk.Align.START)
 
+        bar = Adw.WrapBox(child_spacing=10, line_spacing=8)
         ep_lbl = Gtk.Label(label="SERVER")
         ep_lbl.add_css_class("wblk-caption")
         self.remote_ep_entry = Gtk.Entry()
         self.remote_ep_entry.add_css_class("wblk-entry")
         self.remote_ep_entry.add_css_class("mono")
         self.remote_ep_entry.set_text(self.prefs["remote_endpoint"])
-        self.remote_ep_entry.set_width_chars(22)
+        self.remote_ep_entry.set_width_chars(20)
 
+        tofu_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.remote_tofu_switch = Gtk.Switch()
         self.remote_tofu_switch.set_active(True)
         self.remote_tofu_switch.set_valign(Gtk.Align.CENTER)
-        tofu_lbl = Gtk.Label(label="TOFU if unknown")
+        tofu_lbl = Gtk.Label(label="TOFU")
         tofu_lbl.add_css_class("wblk-body")
+        tofu_wrap.append(self.remote_tofu_switch)
+        tofu_wrap.append(tofu_lbl)
 
         self.remote_status_pill = make_pill("Offline", "muted")
-
-        sp = Gtk.Box()
-        sp.set_hexpand(True)
 
         self.remote_scan_btn = Gtk.Button(label="Scan Drives")
         self.remote_scan_btn.add_css_class("wblk-btn-primary")
@@ -737,14 +784,13 @@ class WblkWindow(Adw.ApplicationWindow):
 
         bar.append(ep_lbl)
         bar.append(self.remote_ep_entry)
-        bar.append(self.remote_tofu_switch)
-        bar.append(tofu_lbl)
+        bar.append(tofu_wrap)
         bar.append(self.remote_status_pill)
-        bar.append(sp)
         bar.append(self.remote_scan_btn)
-        page.append(bar)
+        bar_card.append(bar)
+        page.append(bar_card)
 
-        self.remote_catalog_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.remote_catalog_hdr = Adw.WrapBox(child_spacing=10, line_spacing=6)
         self.remote_catalog_hdr.set_visible(False)
         self.remote_catalog_lbl = Gtk.Label(label="", xalign=0.0)
         self.remote_catalog_lbl.add_css_class("wblk-subhead")
@@ -759,21 +805,22 @@ class WblkWindow(Adw.ApplicationWindow):
         self.remote_drives_flow = Gtk.FlowBox()
         self.remote_drives_flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.remote_drives_flow.set_homogeneous(True)
-        self.remote_drives_flow.set_min_children_per_line(2)
+        self.remote_drives_flow.set_min_children_per_line(1)
         self.remote_drives_flow.set_max_children_per_line(2)
-        self.remote_drives_flow.set_column_spacing(14)
-        self.remote_drives_flow.set_row_spacing(14)
+        self.remote_drives_flow.set_column_spacing(10)
+        self.remote_drives_flow.set_row_spacing(10)
+        self.remote_drives_flow.set_valign(Gtk.Align.START)
         page.append(self.remote_drives_flow)
 
-        self.remote_empty_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.remote_empty_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.remote_empty_card.add_css_class("wblk-card")
+        self.remote_empty_card.set_valign(Gtk.Align.START)
         e_title = Gtk.Label(label="No remote server connected yet", xalign=0.0)
         e_title.add_css_class("wblk-subhead")
-        e_body = Gtk.Label(
-            label="Enter a WBLK endpoint above and click Scan Drives, or switch to Host Server to share this HP Pavilion's local drives.",
-            xalign=0.0,
+        e_body = make_wrapping_lbl(
+            "Enter a WBLK endpoint above and click Scan Drives, or switch to Host Server to share local drives.",
+            "wblk-secondary",
         )
-        e_body.add_css_class("wblk-secondary")
         self.remote_empty_card.append(e_title)
         self.remote_empty_card.append(e_body)
         page.append(self.remote_empty_card)
@@ -782,31 +829,22 @@ class WblkWindow(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------------ Benchmark Page
     def _build_benchmark_page(self) -> Gtk.ScrolledWindow:
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-        page.set_margin_top(20)
-        page.set_margin_bottom(24)
-        scroll.set_child(page)
+        scroll, page = make_page_scroll()
 
         h1 = Gtk.Label(label="Benchmark & Live Telemetry", xalign=0.0)
         h1.add_css_class("wblk-title")
-        sub = Gtk.Label(
-            label="Real-time server metrics from wblk-server plus direct encrypted UDP throughput and RTT analysis.",
-            xalign=0.0,
+        sub = make_wrapping_lbl(
+            "Real-time server metrics plus direct encrypted UDP throughput and RTT analysis.",
+            "wblk-subtitle",
         )
-        sub.add_css_class("wblk-subtitle")
         page.append(h1)
         page.append(sub)
 
-        # Live server telemetry card
-        tele_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        tele_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         tele_card.add_css_class("wblk-card")
-        thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        tlbl = Gtk.Label(label="Live Linux Server Telemetry", xalign=0.0)
+        tele_card.set_valign(Gtk.Align.START)
+        thdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tlbl = Gtk.Label(label="Live Server Telemetry", xalign=0.0)
         tlbl.add_css_class("wblk-subhead")
         tlbl.set_hexpand(True)
         self.tele_sess_pill = make_pill("Server Stopped", "muted")
@@ -814,55 +852,63 @@ class WblkWindow(Adw.ApplicationWindow):
         thdr.append(self.tele_sess_pill)
         tele_card.append(thdr)
 
-        grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        grid = Gtk.FlowBox()
+        grid.set_selection_mode(Gtk.SelectionMode.NONE)
         grid.set_homogeneous(True)
+        grid.set_min_children_per_line(2)
+        grid.set_max_children_per_line(4)
+        grid.set_column_spacing(8)
+        grid.set_row_spacing(8)
 
-        c0, self.bm_read_val, _ = make_metric_tile("READ THROUGHPUT", "0.00 MB/s", "accent")
+        c0, self.bm_read_val, _ = make_metric_tile("READ SPEED", "0.00 MB/s", "accent")
         self.bm_read_bar = Gtk.ProgressBar()
         self.bm_read_bar.add_css_class("wblk-bar")
         c0.append(self.bm_read_bar)
 
-        c1, self.bm_write_val, _ = make_metric_tile("WRITE THROUGHPUT", "0.00 MB/s", "success")
+        c1, self.bm_write_val, _ = make_metric_tile("WRITE SPEED", "0.00 MB/s", "success")
         self.bm_write_bar = Gtk.ProgressBar()
         self.bm_write_bar.add_css_class("wblk-bar")
         self.bm_write_bar.add_css_class("wblk-bar-green")
         c1.append(self.bm_write_bar)
 
-        c2, self.bm_nack_val, self.bm_nack_sub = make_metric_tile("NACK RETRANSMITS", "0 (0.00%)", "")
+        c2, self.bm_nack_val, self.bm_nack_sub = make_metric_tile("NACK RETX", "0 (0.00%)", "")
         self.bm_nack_sub.set_label("Ring Miss: 0")
         self.bm_nack_sub.set_visible(True)
 
-        c3, self.bm_sec_val, self.bm_sec_sub = make_metric_tile("SECURITY DROPS", "0 / 0", "success")
+        c3, self.bm_sec_val, self.bm_sec_sub = make_metric_tile("AUTH / REPLAY", "0 / 0", "success")
         self.bm_sec_sub.set_label("KeyFP: none")
         self.bm_sec_sub.set_visible(True)
 
         for col in (c0, c1, c2, c3):
             grid.append(col)
+            fc = col.get_parent()
+            if fc:
+                fc.set_focusable(False)
         tele_card.append(grid)
         page.append(tele_card)
 
-        # Remote Benchmark Runner Card
-        run_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        run_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         run_card.add_css_class("wblk-card")
+        run_card.set_valign(Gtk.Align.START)
         r_title = Gtk.Label(label="Encrypted UDP Benchmark Runner", xalign=0.0)
         r_title.add_css_class("wblk-subhead")
         run_card.append(r_title)
 
-        row_cfg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        row_cfg = Adw.WrapBox(child_spacing=14, line_spacing=8)
 
-        c_ep = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        c_ep = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         l_ep = Gtk.Label(label="ENDPOINT", xalign=0.0)
         l_ep.add_css_class("wblk-caption")
         self.bench_ep_entry = Gtk.Entry()
         self.bench_ep_entry.add_css_class("wblk-entry")
         self.bench_ep_entry.add_css_class("mono")
         self.bench_ep_entry.set_text(self.prefs["remote_endpoint"])
-        self.bench_ep_entry.set_width_chars(20)
+        self.bench_ep_entry.set_width_chars(19)
         c_ep.append(l_ep)
         c_ep.append(self.bench_ep_entry)
         row_cfg.append(c_ep)
 
-        c_drv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        c_drv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         l_drv = Gtk.Label(label="DRIVE", xalign=0.0)
         l_drv.add_css_class("wblk-caption")
         self.bench_drive_model = Gtk.StringList.new(["Drive #0"])
@@ -871,8 +917,8 @@ class WblkWindow(Adw.ApplicationWindow):
         c_drv.append(self.bench_drive_dd)
         row_cfg.append(c_drv)
 
-        c_win = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        l_win = Gtk.Label(label="WINDOW BLOCKS", xalign=0.0)
+        c_win = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        l_win = Gtk.Label(label="WINDOW", xalign=0.0)
         l_win.add_css_class("wblk-caption")
         win_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         win_seg.add_css_class("linked")
@@ -892,14 +938,14 @@ class WblkWindow(Adw.ApplicationWindow):
         c_win.append(win_seg)
         row_cfg.append(c_win)
 
-        c_mib = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        l_mib = Gtk.Label(label="TRANSFER SIZE", xalign=0.0)
+        c_mib = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        l_mib = Gtk.Label(label="SIZE", xalign=0.0)
         l_mib.add_css_class("wblk-caption")
         mib_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         mib_seg.add_css_class("linked")
         first_m: Gtk.ToggleButton | None = None
         for m in (8, 16, 32, 64):
-            btn = Gtk.ToggleButton(label=f"{m} MiB")
+            btn = Gtk.ToggleButton(label=f"{m}M")
             btn.add_css_class("wblk-seg-btn")
             if first_m is None:
                 first_m = btn
@@ -918,18 +964,24 @@ class WblkWindow(Adw.ApplicationWindow):
         div.add_css_class("wblk-divider")
         run_card.append(div)
 
-        row_act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_act = Adw.WrapBox(child_spacing=12, line_spacing=6)
+        sw1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.bench_ro_sw = Gtk.Switch()
         self.bench_ro_sw.set_active(True)
         self.bench_ro_sw.set_valign(Gtk.Align.CENTER)
-        l_bro = Gtk.Label(label="Read-Only Safety")
+        l_bro = Gtk.Label(label="Read-Only")
         l_bro.add_css_class("wblk-body")
+        sw1.append(self.bench_ro_sw)
+        sw1.append(l_bro)
 
+        sw2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.bench_ra_sw = Gtk.Switch()
         self.bench_ra_sw.set_active(True)
         self.bench_ra_sw.set_valign(Gtk.Align.CENTER)
-        l_bra = Gtk.Label(label="32-Block Read-Ahead")
+        l_bra = Gtk.Label(label="32-Blk Read-Ahead")
         l_bra.add_css_class("wblk-body")
+        sw2.append(self.bench_ra_sw)
+        sw2.append(l_bra)
 
         self.bench_status_lbl = Gtk.Label(label="Ready", xalign=0.0)
         self.bench_status_lbl.add_css_class("mono")
@@ -941,80 +993,62 @@ class WblkWindow(Adw.ApplicationWindow):
         self.bench_run_btn.add_css_class("wblk-btn-primary")
         self.bench_run_btn.connect("clicked", lambda *_: self.action_run_benchmark())
 
-        row_act.append(self.bench_ro_sw)
-        row_act.append(l_bro)
-        row_act.append(self.bench_ra_sw)
-        row_act.append(l_bra)
+        row_act.append(sw1)
+        row_act.append(sw2)
         row_act.append(self.bench_status_lbl)
         row_act.append(self.bench_run_btn)
         run_card.append(row_act)
         page.append(run_card)
 
-        self.bench_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.bench_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         page.append(self.bench_results_box)
 
         return scroll
 
     # ------------------------------------------------------------------ Security Page
     def _build_security_page(self) -> Gtk.ScrolledWindow:
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-        page.set_margin_top(20)
-        page.set_margin_bottom(24)
-        scroll.set_child(page)
+        scroll, page = make_page_scroll()
 
         h1 = Gtk.Label(label="Security & Trust", xalign=0.0)
         h1.add_css_class("wblk-title")
-        sub = Gtk.Label(
-            label="WBLK v1 cryptographic identity, AES-256-GCM parameters, and ~/.config/wblk/known_servers.",
-            xalign=0.0,
+        sub = make_wrapping_lbl(
+            "WBLK v1 cryptographic identity, AES-256-GCM parameters, and ~/.config/wblk/known_servers.",
+            "wblk-subtitle",
         )
-        sub.add_css_class("wblk-subtitle")
         page.append(h1)
         page.append(sub)
 
-        # Cipher profile card
-        c_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         c_card.add_css_class("wblk-card")
+        c_card.set_valign(Gtk.Align.START)
         ct = Gtk.Label(label="Immutable Cipher Profile", xalign=0.0)
         ct.add_css_class("wblk-subhead")
         c_card.append(ct)
-        pills = Gtk.FlowBox()
-        pills.set_selection_mode(Gtk.SelectionMode.NONE)
-        pills.set_max_children_per_line(4)
-        pills.set_column_spacing(8)
-        pills.set_row_spacing(8)
+        pills = Adw.WrapBox(child_spacing=6, line_spacing=6)
         for text in (
-            "X25519 Ephemeral ECDH",
-            "Ed25519 Server Pinning (TOFU)",
-            "HKDF-SHA256 Directional Keys",
-            "AES-256-GCM (24B AAD + 16B Tag)",
-            "256-Packet Anti-Replay",
+            "X25519 ECDH",
+            "Ed25519 Pinning",
+            "HKDF-SHA256",
+            "AES-256-GCM (24B AAD)",
+            "256-Pkt Anti-Replay",
         ):
-            p = make_pill(text, "accent")
-            pills.append(p)
-            fb_child = p.get_parent()
-            if fb_child:
-                fb_child.set_focusable(False)
+            pills.append(make_pill(text, "accent"))
         c_card.append(pills)
         page.append(c_card)
 
-        # Local Server Identity Card
-        id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         id_card.add_css_class("wblk-card")
-        idt = Gtk.Label(label="This Machine's Server Identity (Ed25519)", xalign=0.0)
+        id_card.set_valign(Gtk.Align.START)
+        idt = Gtk.Label(label="Server Identity (Ed25519)", xalign=0.0)
         idt.add_css_class("wblk-subhead")
         id_path = Gtk.Label(label=f"Key File: {self.identity_key_path}", xalign=0.0)
         id_path.add_css_class("mono")
         id_path.add_css_class("wblk-secondary")
+        id_path.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         id_card.append(idt)
         id_card.append(id_path)
 
-        pk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        pk_row = Adw.WrapBox(child_spacing=10, line_spacing=6)
         pk_pre = Gtk.Label(label="Pin PubKey:")
         pk_pre.add_css_class("wblk-body")
         pk_val = Gtk.Label(label=self.server_pubkey_b64, xalign=0.0)
@@ -1022,7 +1056,6 @@ class WblkWindow(Adw.ApplicationWindow):
         pk_val.add_css_class("wblk-body")
         pk_val.add_css_class("success")
         pk_val.set_selectable(True)
-        pk_val.set_hexpand(True)
         btn_cpk = Gtk.Button(label="Copy PubKey")
         btn_cpk.add_css_class("wblk-btn-primary")
         btn_cpk.connect("clicked", lambda *_: self._copy_and_toast(self.server_pubkey_b64, "Copied Ed25519 Pin PubKey"))
@@ -1031,7 +1064,7 @@ class WblkWindow(Adw.ApplicationWindow):
         pk_row.append(btn_cpk)
         id_card.append(pk_row)
 
-        cmd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        cmd_box = Adw.WrapBox(child_spacing=10, line_spacing=6)
         cmd_box.add_css_class("wblk-elevated")
         self.sec_cmd_lbl = Gtk.Label(
             label=f"wblk-mount --server {self.lan_ip}:{self.prefs['host_port']} --server-pubkey '{self.server_pubkey_b64}'",
@@ -1040,8 +1073,8 @@ class WblkWindow(Adw.ApplicationWindow):
         self.sec_cmd_lbl.add_css_class("mono")
         self.sec_cmd_lbl.add_css_class("wblk-secondary")
         self.sec_cmd_lbl.set_selectable(True)
+        self.sec_cmd_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         self.sec_cmd_lbl.set_hexpand(True)
-        self.sec_cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         btn_ccmd = Gtk.Button(label="Copy Client Cmd")
         btn_ccmd.add_css_class("wblk-btn-secondary")
         btn_ccmd.connect("clicked", lambda *_: self.action_copy_client_cmd())
@@ -1050,13 +1083,14 @@ class WblkWindow(Adw.ApplicationWindow):
         id_card.append(cmd_box)
         page.append(id_card)
 
-        # Known Servers Card
-        ks_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        ks_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         ks_card.add_css_class("wblk-card")
-        ks_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        kst = Gtk.Label(label="Pinned Remote Servers (~/.config/wblk/known_servers)", xalign=0.0)
+        ks_card.set_valign(Gtk.Align.START)
+        ks_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        kst = Gtk.Label(label="Pinned Servers (~/.config/wblk/known_servers)", xalign=0.0)
         kst.add_css_class("wblk-subhead")
         kst.set_hexpand(True)
+        kst.set_ellipsize(Pango.EllipsizeMode.END)
         btn_reload = Gtk.Button(label="Reload")
         btn_reload.add_css_class("wblk-btn-secondary")
         btn_reload.connect("clicked", lambda *_: self.action_reload_known_servers())
@@ -1064,7 +1098,7 @@ class WblkWindow(Adw.ApplicationWindow):
         ks_hdr.append(btn_reload)
         ks_card.append(ks_hdr)
 
-        self.known_servers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.known_servers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         ks_card.append(self.known_servers_box)
 
         div = Gtk.Box()
@@ -1075,17 +1109,18 @@ class WblkWindow(Adw.ApplicationWindow):
         add_lbl.add_css_class("wblk-subhead")
         ks_card.append(add_lbl)
 
-        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        add_row = Adw.WrapBox(child_spacing=8, line_spacing=6)
         self.pin_ep_entry = Gtk.Entry()
         self.pin_ep_entry.add_css_class("wblk-entry")
         self.pin_ep_entry.add_css_class("mono")
         self.pin_ep_entry.set_placeholder_text("192.168.100.50:9876")
-        self.pin_ep_entry.set_width_chars(22)
+        self.pin_ep_entry.set_width_chars(20)
 
         self.pin_pk_entry = Gtk.Entry()
         self.pin_pk_entry.add_css_class("wblk-entry")
         self.pin_pk_entry.add_css_class("mono")
         self.pin_pk_entry.set_placeholder_text("44-char base64 Ed25519 key")
+        self.pin_pk_entry.set_width_chars(32)
         self.pin_pk_entry.set_hexpand(True)
 
         btn_pin = Gtk.Button(label="Pin Key")
@@ -1111,22 +1146,22 @@ class WblkWindow(Adw.ApplicationWindow):
         for entry in self.known_servers:
             ep = entry["endpoint"]
             pk = entry["pubkey_b64"]
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row = Adw.WrapBox(child_spacing=10, line_spacing=6)
             row.add_css_class("wblk-elevated")
 
             ep_l = Gtk.Label(label=ep, xalign=0.0)
             ep_l.add_css_class("mono")
             ep_l.add_css_class("wblk-body")
             ep_l.add_css_class("accent")
-            ep_l.set_width_chars(22)
 
             pk_l = Gtk.Label(label=pk, xalign=0.0)
             pk_l.add_css_class("mono")
             pk_l.add_css_class("wblk-secondary")
             pk_l.set_selectable(True)
             pk_l.set_hexpand(True)
-            pk_l.set_ellipsize(Pango.EllipsizeMode.END)
+            pk_l.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
 
+            btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             b_cp = Gtk.Button(label="Copy")
             b_cp.add_css_class("wblk-btn-secondary")
             b_cp.connect("clicked", lambda *_a, k=pk: self._copy_and_toast(k, "Copied key"))
@@ -1134,35 +1169,37 @@ class WblkWindow(Adw.ApplicationWindow):
             b_rm = Gtk.Button(label="Remove")
             b_rm.add_css_class("wblk-btn-danger")
             b_rm.connect("clicked", lambda *_a, e=ep: self.action_remove_known_server(e))
+            btns.append(b_cp)
+            btns.append(b_rm)
 
             row.append(ep_l)
             row.append(pk_l)
-            row.append(b_cp)
-            row.append(b_rm)
+            row.append(btns)
             self.known_servers_box.append(row)
 
     # ------------------------------------------------------------------ Logs Page
     def _build_logs_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        page.set_margin_start(24)
-        page.set_margin_end(24)
-        page.set_margin_top(20)
-        page.set_margin_bottom(20)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_margin_start(16)
+        page.set_margin_end(16)
+        page.set_margin_top(14)
+        page.set_margin_bottom(16)
 
         h1 = Gtk.Label(label="Activity & Logs", xalign=0.0)
         h1.add_css_class("wblk-title")
-        sub = Gtk.Label(label="Real-time monospace event and daemon output stream.", xalign=0.0)
-        sub.add_css_class("wblk-subtitle")
+        sub = make_wrapping_lbl("Real-time monospace event and daemon output stream.", "wblk-subtitle")
         page.append(h1)
         page.append(sub)
 
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        bar.add_css_class("wblk-card")
+        bar_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        bar_card.add_css_class("wblk-card")
+        bar_card.set_valign(Gtk.Align.START)
 
+        bar = Adw.WrapBox(child_spacing=10, line_spacing=8)
         self.log_search_entry = Gtk.SearchEntry()
         self.log_search_entry.add_css_class("wblk-entry")
         self.log_search_entry.set_placeholder_text("Filter logs...")
-        self.log_search_entry.set_width_chars(22)
+        self.log_search_entry.set_width_chars(18)
         self.log_search_entry.connect("search-changed", lambda *_: self._rerender_logs())
         bar.append(self.log_search_entry)
 
@@ -1185,10 +1222,7 @@ class WblkWindow(Adw.ApplicationWindow):
         self.log_autoscroll_chk.set_active(True)
         bar.append(self.log_autoscroll_chk)
 
-        sp = Gtk.Box()
-        sp.set_hexpand(True)
-        bar.append(sp)
-
+        log_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_copy_all = Gtk.Button(label="Copy All")
         btn_copy_all.add_css_class("wblk-btn-secondary")
         btn_copy_all.connect("clicked", lambda *_: self.action_copy_logs())
@@ -1196,10 +1230,12 @@ class WblkWindow(Adw.ApplicationWindow):
         btn_clear = Gtk.Button(label="Clear")
         btn_clear.add_css_class("wblk-btn-danger")
         btn_clear.connect("clicked", lambda *_: self.action_clear_logs())
+        log_btns.append(btn_copy_all)
+        log_btns.append(btn_clear)
+        bar.append(log_btns)
 
-        bar.append(btn_copy_all)
-        bar.append(btn_clear)
-        page.append(bar)
+        bar_card.append(bar)
+        page.append(bar_card)
 
         log_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         log_frame.add_css_class("wblk-card")
@@ -1233,8 +1269,6 @@ class WblkWindow(Adw.ApplicationWindow):
     def _append_log(self, source: str, level: str, message: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_entries.append((ts, source, level, message))
-        if len(self.log_entries) > 1500:
-            self.log_entries.popleft() if hasattr(self.log_entries, "popleft") else self.log_entries.pop(0)
         if self._log_matches(source, message):
             self._insert_log_line(ts, source, level, message)
 
@@ -1318,10 +1352,10 @@ class WblkWindow(Adw.ApplicationWindow):
         tuned = bool(self.net_buffers.get("tuned", False))
         rmem_mb = int(self.net_buffers.get("rmem_max", 0)) // (1024 * 1024)
         if tuned:
-            set_pill(self.net_buf_pill, "16 MB Buffers OK", "success")
+            set_pill(self.net_buf_pill, "16 MB OK", "success")
             self.net_tune_btn.set_visible(False)
         else:
-            set_pill(self.net_buf_pill, f"{rmem_mb} MB Buffers", "warning")
+            set_pill(self.net_buf_pill, f"{rmem_mb} MB", "warning")
             self.net_tune_btn.set_visible(True)
 
     def action_check_net_buffers(self) -> None:
@@ -1617,8 +1651,9 @@ class WblkWindow(Adw.ApplicationWindow):
         items = []
         for idx, d in enumerate(drives):
             items.append(f"#{d['drive_id']} {d['label']}")
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             card.add_css_class("wblk-card")
+            card.set_valign(Gtk.Align.START)
 
             r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             lbl = Gtk.Label(label=d["label"], xalign=0.0)
@@ -1628,29 +1663,29 @@ class WblkWindow(Adw.ApplicationWindow):
             did.add_css_class("accent")
             did.set_hexpand(True)
             did.set_xalign(0.0)
-            ro_pill = make_pill("Read-Only" if d["read_only"] else "Read/Write", "warning" if d["read_only"] else "success")
+            ro_pill = make_pill("RO" if d["read_only"] else "RW", "warning" if d["read_only"] else "success")
             r1.append(lbl)
             r1.append(did)
             r1.append(ro_pill)
             card.append(r1)
 
-            r2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            r2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             sz = Gtk.Label(label=format_bytes(int(d["total_bytes"])))
             sz.add_css_class("mono")
             sz.add_css_class("wblk-body")
-            blk = Gtk.Label(label=f"•  {d['block_size']} B blocks")
+            blk = Gtk.Label(label=f"• {d['block_size']} B")
             blk.add_css_class("mono")
             blk.add_css_class("wblk-secondary")
             r2.append(sz)
             r2.append(blk)
             if d.get("o_direct"):
-                od = Gtk.Label(label="•  O_DIRECT")
+                od = Gtk.Label(label="• O_DIRECT")
                 od.add_css_class("mono")
                 od.add_css_class("accent")
                 r2.append(od)
             card.append(r2)
 
-            b_bench = Gtk.Button(label="Benchmark This Drive")
+            b_bench = Gtk.Button(label="Benchmark")
             b_bench.add_css_class("wblk-btn-primary")
             b_bench.set_halign(Gtk.Align.START)
             b_bench.connect("clicked", lambda *_a, pos=idx: self._jump_to_bench(pos))
@@ -1660,6 +1695,7 @@ class WblkWindow(Adw.ApplicationWindow):
             fb_child = card.get_parent()
             if fb_child:
                 fb_child.set_focusable(False)
+                fb_child.set_valign(Gtk.Align.START)
 
         self.bench_drive_model = Gtk.StringList.new(items or ["Drive #0"])
         self.bench_drive_dd.set_model(self.bench_drive_model)
@@ -1732,10 +1768,11 @@ class WblkWindow(Adw.ApplicationWindow):
         self.bench_status_lbl.set_label(f"Completed {len(rep['phases'])} phases on '{rep['drive_label']}'")
         clear_container(self.bench_results_box)
         for ph in rep["phases"]:
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             card.add_css_class("wblk-card")
+            card.set_valign(Gtk.Align.START)
 
-            r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            r1 = Adw.WrapBox(child_spacing=10, line_spacing=4)
             t = Gtk.Label(label=ph["name"], xalign=0.0)
             t.add_css_class("wblk-subhead")
             t.set_hexpand(True)
@@ -1752,17 +1789,16 @@ class WblkWindow(Adw.ApplicationWindow):
             pb.set_fraction(min(1.0, max(0.02, ph["mb_per_sec"] / 125.0)))
             card.append(pb)
 
-            stats = Gtk.Label(
-                label=(
+            stats = make_wrapping_lbl(
+                (
                     f"avg {ph['avg_ms']:.2f} ms  |  p50 {ph['p50_ms']:.2f} ms  |  "
                     f"p95 {ph['p95_ms']:.2f} ms  |  p99 {ph['p99_ms']:.2f} ms  |  "
                     f"nacks {ph['nacks']}  |  retx {ph['retransmits']}  |  "
                     f"loss {ph['loss_pct']:.3f}%  |  blocks {ph['blocks_completed']}"
                 ),
-                xalign=0.0,
+                "wblk-secondary",
             )
             stats.add_css_class("mono")
-            stats.add_css_class("wblk-secondary")
             card.append(stats)
             self.bench_results_box.append(card)
         return False
@@ -1809,12 +1845,13 @@ class WblkWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------ Setup Wizard Modal
     def open_setup_wizard(self) -> bool:
         win = Adw.Window(transient_for=self, modal=True, title="Setup & Initialization")
-        win.set_default_size(680, 520)
+        win.set_default_size(620, 470)
+        win.set_size_request(460, 400)
 
         tv = Adw.ToolbarView()
         win.set_content(tv)
         hb = Adw.HeaderBar()
-        hb.set_title_widget(Gtk.Label(label="Wireless Block Bridge — Setup Wizard"))
+        hb.set_title_widget(Gtk.Label(label="Setup Wizard"))
         tv.add_top_bar(hb)
 
         stack = Gtk.Stack()
@@ -1824,50 +1861,50 @@ class WblkWindow(Adw.ApplicationWindow):
         role_choice = {"role": self.prefs.get("last_role", "host")}
 
         # Step 1: Role Selection
-        s1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        s1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for m in ("start", "end", "top", "bottom"):
-            getattr(s1, f"set_margin_{m}")(22)
+            getattr(s1, f"set_margin_{m}")(16)
         t1 = Gtk.Label(label="Choose Machine Role", xalign=0.0)
         t1.add_css_class("wblk-title")
-        sub1 = Gtk.Label(
-            label="Select how this HP Pavilion participates on your encrypted LAN / 5 GHz Wi-Fi storage bridge.",
-            xalign=0.0,
+        sub1 = make_wrapping_lbl(
+            "Select how this machine participates on your encrypted LAN / 5 GHz Wi-Fi bridge.",
+            "wblk-subtitle",
         )
-        sub1.add_css_class("wblk-subtitle")
         s1.append(t1)
         s1.append(sub1)
 
-        cards = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        cards.set_homogeneous(True)
-        cards.set_vexpand(True)
+        cards_flow = Gtk.FlowBox()
+        cards_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        cards_flow.set_homogeneous(True)
+        cards_flow.set_min_children_per_line(1)
+        cards_flow.set_max_children_per_line(2)
+        cards_flow.set_column_spacing(10)
+        cards_flow.set_row_spacing(10)
+        cards_flow.set_valign(Gtk.Align.START)
 
-        c_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         c_host.add_css_class("wblk-card-accent" if role_choice["role"] == "host" else "wblk-card")
         c_host.add_css_class("wblk-card-clickable")
-        c_host.append(make_pill("RECOMMENDED FOR HP PAVILION", "accent"))
+        c_host.append(make_pill("RECOMMENDED", "accent"))
         ht = Gtk.Label(label="Host This Machine (Server)", xalign=0.0)
         ht.add_css_class("wblk-subhead")
-        hb_txt = Gtk.Label(
-            label="Expose local unmounted drives (Sage Cradle 2, Sage's Cradle, New Volume), an attached USB-C SSD, or a sparse test image over AES-256-GCM UDP.",
-            xalign=0.0,
-            wrap=True,
+        hb_txt = make_wrapping_lbl(
+            "Expose local unmounted drives, an attached USB-C SSD, or a sparse test image over AES-256-GCM UDP.",
+            "wblk-secondary",
         )
-        hb_txt.add_css_class("wblk-secondary")
         c_host.append(ht)
         c_host.append(hb_txt)
 
-        c_cli = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_cli = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         c_cli.add_css_class("wblk-card-accent" if role_choice["role"] == "client" else "wblk-card")
         c_cli.add_css_class("wblk-card-clickable")
-        c_cli.append(make_pill("REMOTE STORAGE CLIENT", "accent"))
+        c_cli.append(make_pill("CLIENT MODE", "accent"))
         ct = Gtk.Label(label="Connect as Client", xalign=0.0)
         ct.add_css_class("wblk-subhead")
-        cb_txt = Gtk.Label(
-            label="Connect to another WBLK v1 host (such as your MacBook running wblk-server-mac) with TOFU or explicit Ed25519 key pinning and UDP benchmarking.",
-            xalign=0.0,
-            wrap=True,
+        cb_txt = make_wrapping_lbl(
+            "Connect to another WBLK v1 host (such as your MacBook running wblk-server-mac) with Ed25519 key pinning.",
+            "wblk-secondary",
         )
-        cb_txt.add_css_class("wblk-secondary")
         c_cli.append(ct)
         c_cli.append(cb_txt)
 
@@ -1886,9 +1923,18 @@ class WblkWindow(Adw.ApplicationWindow):
         g2.connect("pressed", lambda *_: pick_role("client"))
         c_cli.add_controller(g2)
 
-        cards.append(c_host)
-        cards.append(c_cli)
-        s1.append(cards)
+        cards_flow.append(c_host)
+        cards_flow.append(c_cli)
+        for c in (c_host, c_cli):
+            fc_p = c.get_parent()
+            if fc_p:
+                fc_p.set_focusable(False)
+                fc_p.set_valign(Gtk.Align.START)
+        s1.append(cards_flow)
+
+        s1_sp = Gtk.Box()
+        s1_sp.set_vexpand(True)
+        s1.append(s1_sp)
 
         f1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         f1_sp = Gtk.Box()
@@ -1902,21 +1948,21 @@ class WblkWindow(Adw.ApplicationWindow):
         stack.add_named(s1, "role_step")
 
         # Step 2A: Host Config
-        s_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        s_host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         for m in ("start", "end", "top", "bottom"):
-            getattr(s_host, f"set_margin_{m}")(22)
+            getattr(s_host, f"set_margin_{m}")(16)
         ht2 = Gtk.Label(label="Configure Host Server", xalign=0.0)
         ht2.add_css_class("wblk-title")
         s_host.append(ht2)
 
-        h_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        h_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         h_box.add_css_class("wblk-elevated")
-        h_r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        h_r1 = Adw.WrapBox(child_spacing=10, line_spacing=6)
         wiz_port = Gtk.Entry()
         wiz_port.add_css_class("wblk-entry")
         wiz_port.add_css_class("mono")
         wiz_port.set_text(self.host_port_entry.get_text())
-        wiz_port.set_width_chars(7)
+        wiz_port.set_width_chars(6)
         wiz_ro = Gtk.Switch()
         wiz_ro.set_active(self.host_ro_switch.get_active())
         wiz_ro.set_valign(Gtk.Align.CENTER)
@@ -1925,7 +1971,7 @@ class WblkWindow(Adw.ApplicationWindow):
         h_r1.append(wiz_ro)
         h_r1.append(Gtk.Label(label="Read-Only"))
         h_box.append(h_r1)
-        h_ep = Gtk.Label(label=f"LAN Endpoint: {self.lan_ip}:{wiz_port.get_text()}  |  Pin PubKey: {self.server_pubkey_b64}", xalign=0.0)
+        h_ep = Gtk.Label(label=f"LAN: {self.lan_ip}:{wiz_port.get_text()}  |  Pin: {self.server_pubkey_b64}", xalign=0.0)
         h_ep.add_css_class("mono")
         h_ep.add_css_class("wblk-secondary")
         h_ep.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1934,7 +1980,7 @@ class WblkWindow(Adw.ApplicationWindow):
 
         drv_sc = Gtk.ScrolledWindow()
         drv_sc.set_vexpand(True)
-        drv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        drv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         drv_sc.set_child(drv_list)
         for d in self.local_drives:
             if d.get("protected_reason") is None and (d["size_bytes"] >= 1024 ** 3 or self.selected_drives.get(d["path"], False)):
@@ -1970,14 +2016,14 @@ class WblkWindow(Adw.ApplicationWindow):
         stack.add_named(s_host, "host_step")
 
         # Step 2B: Client Config
-        s_cli = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        s_cli = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         for m in ("start", "end", "top", "bottom"):
-            getattr(s_cli, f"set_margin_{m}")(22)
+            getattr(s_cli, f"set_margin_{m}")(16)
         ct2 = Gtk.Label(label="Connect to Remote WBLK Host", xalign=0.0)
         ct2.add_css_class("wblk-title")
         s_cli.append(ct2)
 
-        c_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         c_box.add_css_class("wblk-elevated")
         wiz_ep = Gtk.Entry()
         wiz_ep.add_css_class("wblk-entry")
@@ -1989,7 +2035,7 @@ class WblkWindow(Adw.ApplicationWindow):
         b_tofu = Gtk.ToggleButton(label="Trust on First Use (TOFU)")
         b_tofu.add_css_class("wblk-seg-btn")
         b_tofu.set_active(True)
-        b_pin = Gtk.ToggleButton(label="Paste Server Ed25519 Key")
+        b_pin = Gtk.ToggleButton(label="Paste Ed25519 Key")
         b_pin.add_css_class("wblk-seg-btn")
         b_pin.set_group(b_tofu)
         t_seg.append(b_tofu)
@@ -2013,13 +2059,11 @@ class WblkWindow(Adw.ApplicationWindow):
         wiz_res.set_vexpand(True)
         s_cli.append(wiz_res)
 
-        fc = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        fc = Adw.WrapBox(child_spacing=8, line_spacing=6)
         b_back_c = Gtk.Button(label="←  Back")
         b_back_c.add_css_class("wblk-btn-secondary")
         b_back_c.connect("clicked", lambda *_: stack.set_visible_child_name("role_step"))
-        fc_sp = Gtk.Box()
-        fc_sp.set_hexpand(True)
-        b_test = Gtk.Button(label="Test Connection & Pin Key")
+        b_test = Gtk.Button(label="Test & Pin Key")
         b_test.add_css_class("wblk-btn-primary")
         b_cont = Gtk.Button(label="Continue to Drives")
         b_cont.add_css_class("wblk-btn-secondary")
@@ -2061,7 +2105,6 @@ class WblkWindow(Adw.ApplicationWindow):
         b_test.connect("clicked", do_test)
         b_cont.connect("clicked", finish_cli)
         fc.append(b_back_c)
-        fc.append(fc_sp)
         fc.append(b_test)
         fc.append(b_cont)
         s_cli.append(fc)
