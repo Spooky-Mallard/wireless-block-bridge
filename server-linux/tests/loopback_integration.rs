@@ -62,6 +62,7 @@ impl TestServerGuard {
             allow_mounted: false,
             allow_buffered_fallback: false, // enforce real O_DIRECT on ext4!
             metrics_interval_ms: 0,
+            max_mbps: 0,
             quiet: true,
         };
 
@@ -641,4 +642,43 @@ fn duplicate_write_chunks_are_deduplicated_after_commit() {
         snap2.blocks_written, 1,
         "duplicate WRITE_CHUNKs after commit must not re-write or re-flush disk"
     );
+}
+
+#[test]
+fn coalesced_64_block_read_with_tx_pacer() {
+    let srv = TestServerGuard::start("coalesced-64", &["local-ssd"]);
+    let (sock, mut sess, _body) = client_connect(srv.addr, &srv.identity_pk, 0);
+
+    const COUNT: u32 = 64;
+    for i in 0..COUNT {
+        let data = deterministic_block(200 + i);
+        send_block_write(&sock, &mut sess, i + 1, 200 + i, &data);
+        let (hdr, pt) = recv_decrypted(&sock, &mut sess);
+        assert_eq!(hdr.msg_type, MsgType::WriteAck);
+        assert_eq!(decode_write_ack(&pt).unwrap(), WriteAckStatus::Ok);
+    }
+
+    let mut wire = [0u8; MAX_UDP_PAYLOAD];
+    let req_pt = encode_read_req(COUNT as u16).unwrap();
+    let n = sess
+        .seal_frame_into(MsgType::ReadReq, 0, 0, 1, 200, &req_pt, &mut wire)
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+
+    let mut reassembled: HashMap<u32, [u8; BLOCK_SIZE]> = HashMap::new();
+    let mut masks: HashMap<u32, u8> = HashMap::new();
+    for _ in 0..(COUNT * CHUNKS_PER_BLOCK as u32) {
+        let (hdr, pt) = recv_decrypted(&sock, &mut sess);
+        assert_eq!(hdr.msg_type, MsgType::DataChunk);
+        let (off, len) = chunk_range(hdr.chunk_idx).unwrap();
+        let blk = reassembled.entry(hdr.lba).or_insert([0u8; BLOCK_SIZE]);
+        blk[off..off + len].copy_from_slice(&pt);
+        *masks.entry(hdr.lba).or_insert(0) |= 1 << hdr.chunk_idx;
+    }
+
+    for i in 0..COUNT {
+        let lba = 200 + i;
+        assert_eq!(masks.get(&lba), Some(&0b111));
+        assert_eq!(reassembled[&lba], deterministic_block(lba));
+    }
 }

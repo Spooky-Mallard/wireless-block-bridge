@@ -1,0 +1,21 @@
+[package]
+name = "wblk-android-core"
+version = "0.1.0"
+edition = "2021"
+description = "Thin Android ARM64/ARMv7 JNI bindings over wblk-core (WBLK v1 + NTFS SAF streaming)"
+
+[lib]
+name = "wblk_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wblk-core = { path = "../../client-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

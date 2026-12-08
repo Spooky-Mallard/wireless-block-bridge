@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use crate::protocol::{AlignedBlock, MAX_WINDOW_BLOCKS};
 use crate::storage::{BlockStore, ClientError, ClientStats, DriveInfo};
 
-pub const PREFETCH_BLOCKS: usize = 32;
-pub const CACHE_CAPACITY_BLOCKS: usize = 256; // 1 MiB of 4KB aligned blocks
+pub const PREFETCH_BLOCKS: usize = 64;
+pub const CACHE_CAPACITY_BLOCKS: usize = 1024; // 4 MiB of 4KB aligned blocks
 
 struct CacheState {
     slots: Vec<AlignedBlock>,

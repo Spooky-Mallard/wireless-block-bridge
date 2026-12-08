@@ -1,0 +1,16 @@
+[package]
+name = "wblk-core"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform encrypted UDP WBLK v1 client engine, read-ahead prefetcher, and cached-extent NTFS reader"
+
+[lib]
+name = "wblk_core"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+ntfs = "0.4"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }

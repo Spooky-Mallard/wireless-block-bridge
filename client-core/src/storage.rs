@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io;
 
+use serde::Serialize;
+
 use crate::crypto::CryptoError;
 use crate::known_servers::PinError;
 use crate::net::SocketBufReport;
@@ -78,7 +80,8 @@ impl DriveInfo {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientStats {
     pub blocks_read: u64,
     pub blocks_written: u64,

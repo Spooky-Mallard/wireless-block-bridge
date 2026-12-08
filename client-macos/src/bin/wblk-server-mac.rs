@@ -24,9 +24,9 @@ use wblk_client::protocol::{
     chunk_range, decode_read_req, encode_write_ack, AlignedBlock, DriveCatalogEntry,
     HandshakeBody, Header, MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE,
     CAP_MULTI_DRIVE_CATALOG, CAP_O_DIRECT_ACTIVE, CAP_READ_ONLY, CHUNKS_PER_BLOCK, CHUNK0_SIZE,
-    DEFAULT_PORT, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH,
-    HANDSHAKE_INIT_SIZE, MAX_DRIVES, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS, PROTOCOL_VERSION,
-    SERVER_RING_BLOCKS,
+    DEFAULT_MAX_MBPS, DEFAULT_PORT, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, FLAG_END_OF_BLOCK,
+    FLAG_SYNC_FLUSH, HANDSHAKE_INIT_SIZE, MAX_DRIVES, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
+    PROTOCOL_VERSION, SERVER_RING_BLOCKS,
 };
 
 const MAX_SESSIONS: usize = 16;
@@ -85,6 +85,65 @@ struct Cli {
     /// Throughput metrics print interval in milliseconds (0 disables)
     #[arg(long = "metrics-interval-ms", default_value_t = 2000)]
     metrics_interval_ms: u64,
+
+    /// Server TX rate limit in Mbps via token bucket (0 = uncapped)
+    #[arg(long = "max-mbps", default_value_t = DEFAULT_MAX_MBPS)]
+    max_mbps: u32,
+}
+
+struct TokenBucketPacer {
+    max_mbps: u32,
+    bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucketPacer {
+    fn new(max_mbps: u32) -> Self {
+        if max_mbps == 0 {
+            return Self {
+                max_mbps: 0,
+                bytes_per_sec: 0.0,
+                burst_bytes: 0.0,
+                tokens: 0.0,
+                last_refill: Instant::now(),
+            };
+        }
+        let bytes_per_sec = (max_mbps as f64) * 1_000_000.0 / 8.0;
+        let burst_bytes = (bytes_per_sec * 0.005).max(131_072.0);
+        Self {
+            max_mbps,
+            bytes_per_sec,
+            burst_bytes,
+            tokens: burst_bytes,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn consume_and_wait(&mut self, wire_bytes: usize) {
+        if self.max_mbps == 0 || wire_bytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.burst_bytes);
+            self.last_refill = now;
+        }
+        self.tokens -= wire_bytes as f64;
+        if self.tokens < 0.0 {
+            let wait_secs = (-self.tokens) / self.bytes_per_sec;
+            if wait_secs > 0.000_05 {
+                let sleep_start = Instant::now();
+                std::thread::sleep(Duration::from_secs_f64(wait_secs));
+                let actual = sleep_start.elapsed().as_secs_f64();
+                self.tokens =
+                    (self.tokens + actual * self.bytes_per_sec).min(self.burst_bytes);
+                self.last_refill = Instant::now();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -642,10 +701,16 @@ fn main() {
 
     let lan_ip = detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
 
+    let pace_str = if cli.max_mbps == 0 {
+        "uncapped".to_string()
+    } else {
+        format!("{} Mbps ({:.1} MB/s)", cli.max_mbps, cli.max_mbps as f64 / 8.0)
+    };
     println!("============================================================");
     println!(" Wireless Block Bridge macOS Server (WBLK v{PROTOCOL_VERSION})");
     println!("============================================================");
     println!(" Listen UDP   : {bound_addr}");
+    println!(" TX Pacing    : {pace_str}");
     println!(" LAN IPv4     : {lan_ip}:{}", bound_addr.port());
     println!(" Identity Key : {}", identity.path().display());
     println!(" Pin PubKey   : {}", identity.public_key_base64());
@@ -707,6 +772,7 @@ fn main() {
     let mut fallback_block = AlignedBlock::zeroed();
     let mut metrics = ServerMetrics::default();
     let mut last_metrics = Instant::now();
+    let mut pacer = TokenBucketPacer::new(cli.max_mbps);
 
     while !GLOBAL_SHUTDOWN.load(Ordering::Relaxed) {
         if cli.metrics_interval_ms > 0
@@ -875,6 +941,7 @@ fn main() {
                             &slot.block.data[off..off + len],
                             &mut tx_buf,
                         ) {
+                            pacer.consume_and_wait(wlen);
                             let _ = sock.send_to(&tx_buf[..wlen], peer);
                         }
                     }
@@ -919,6 +986,7 @@ fn main() {
                         slice,
                         &mut tx_buf,
                     ) {
+                        pacer.consume_and_wait(wlen);
                         let _ = sock.send_to(&tx_buf[..wlen], peer);
                     }
                 });

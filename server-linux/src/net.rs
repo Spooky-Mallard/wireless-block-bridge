@@ -6,6 +6,8 @@ use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::unix::io::AsRawFd;
 
+use crate::pacer::TokenBucketPacer;
+
 pub const TARGET_SOCK_BUF_BYTES: usize = 16 * 1024 * 1024;
 pub const RECV_BATCH_SIZE: usize = 64;
 pub const SEND_BATCH_SIZE: usize = 64;
@@ -202,6 +204,7 @@ pub struct SendBatch {
     iovs: Box<[libc::iovec; SEND_BATCH_SIZE]>,
     hdrs: Box<[libc::mmsghdr; SEND_BATCH_SIZE]>,
     count: usize,
+    queued_bytes: usize,
 }
 
 impl Default for SendBatch {
@@ -240,6 +243,7 @@ impl SendBatch {
             iovs,
             hdrs,
             count: 0,
+            queued_bytes: 0,
         }
     }
 
@@ -248,9 +252,10 @@ impl SendBatch {
         &mut self,
         sock: &UdpBatchSocket,
         dest: SocketAddr,
+        pacer: &mut TokenBucketPacer,
     ) -> io::Result<(&mut [u8], usize)> {
         if self.count == SEND_BATCH_SIZE {
-            self.flush(sock)?;
+            self.flush(sock, pacer)?;
         }
         let idx = self.count;
         let (storage, alen) = std_to_sockaddr(dest);
@@ -264,6 +269,7 @@ impl SendBatch {
     pub fn commit_slot(&mut self, idx: usize, len: usize) {
         debug_assert!(len <= PKT_BUF_CAP);
         self.lens[idx] = len;
+        self.queued_bytes = self.queued_bytes.saturating_add(len);
     }
 
     pub fn enqueue_copy(
@@ -271,6 +277,7 @@ impl SendBatch {
         sock: &UdpBatchSocket,
         dest: SocketAddr,
         data: &[u8],
+        pacer: &mut TokenBucketPacer,
     ) -> io::Result<()> {
         if data.len() > PKT_BUF_CAP {
             return Err(io::Error::new(
@@ -278,17 +285,20 @@ impl SendBatch {
                 "datagram exceeds PKT_BUF_CAP",
             ));
         }
-        let (buf, idx) = self.alloc_slot(sock, dest)?;
+        let (buf, idx) = self.alloc_slot(sock, dest, pacer)?;
         buf[..data.len()].copy_from_slice(data);
         self.commit_slot(idx, data.len());
         Ok(())
     }
 
-    /// Sends all queued datagrams using batched `sendmmsg` syscalls.
-    pub fn flush(&mut self, sock: &UdpBatchSocket) -> io::Result<()> {
+    /// Sends all queued datagrams using batched `sendmmsg` syscalls, paced via token bucket.
+    pub fn flush(&mut self, sock: &UdpBatchSocket, pacer: &mut TokenBucketPacer) -> io::Result<()> {
         if self.count == 0 {
             return Ok(());
         }
+        let wire_bytes = self.queued_bytes;
+        self.queued_bytes = 0;
+        pacer.consume_and_wait(wire_bytes);
         for i in 0..self.count {
             self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
             self.iovs[i].iov_len = self.lens[i];

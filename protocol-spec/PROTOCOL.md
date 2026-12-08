@@ -18,7 +18,9 @@ This document is the authoritative wire specification for **Wireless Block Bridg
 | Header / AAD Size | `24` bytes | Unencrypted header authenticated as GCM AAD |
 | GCM Auth Tag Size | `16` bytes | AES-256-GCM integrity & authenticity |
 | Max UDP Payload | `1,408` bytes | `24 + 1368 + 16 = 1408 B` (64 B under 1500B IPv4 MTU, 44 B under IPv6 MTU; zero IP fragmentation) |
-| In-Flight Window | `128` blocks (`512 KiB`) | Max blocks requested per `READ_REQ` or covered by `NACK_BITMAP` |
+| Default Sliding Window | `64` blocks (`256 KiB`) | Default per-request / in-flight burst optimizing 5 GHz Wi-Fi A-MPDU efficiency without starving concurrent LAN traffic |
+| Max In-Flight Window | `128` blocks (`512 KiB`) | Protocol ceiling requested per `READ_REQ` or covered by `NACK_BITMAP` |
+| Default Server TX Pacing | `240` Mbps (`30 MB/s`) | Optional token-bucket ceiling (`--max-mbps`, `0` = uncapped) preserving shared Wi-Fi internet headroom |
 | Server TX RAM Ring | `256` blocks (`1 MiB`) | Stores recently served plaintext blocks for zero-SSD-I/O NACK retransmits |
 | Anti-Replay Window | `256` packets | Sliding bitmask tracking `pkt_counter` per direction |
 | Max Drives / Catalog | `16` drives | Advertised in encrypted `HANDSHAKE_RESP` (`drive_count <= 16`) |
@@ -174,10 +176,10 @@ Each session maintains `highest_counter: u64` and `bitmap: [u64; 4]` (256 bits) 
 
 ### `0x01` — `READ_REQ` (Client → Server)
 Plaintext payload (4 bytes; 0 bytes allowed as legacy single-block read `block_count = 1`):
-- `0..2` `block_count`: `u16` (`1..=128`)
+- `0..2` `block_count`: `u16` (`1..=128`; default client batch `64` blocks / `256 KiB`)
 - `2..4` `reserved`: `u16` (`0`)
 
-Requests blocks `[lba .. lba + block_count)` assigned sequence IDs `[seq_id .. seq_id.wrapping_add(block_count))`.
+Coalesced multi-block read: a single uplink `READ_REQ` requests up to 64 (max 128) contiguous 4,096-byte blocks `[lba .. lba + block_count)` assigned sequential IDs `[seq_id .. seq_id.wrapping_add(block_count))`. On the Linux server, contiguous blocks are fetched via coalesced `O_DIRECT` `preadv()` into the TX ring buffer and streamed back-to-back via `sendmmsg` (with per-packet AES-256-GCM encryption, optional TX token-bucket pacing, and NACK Selective Repeat recovery).
 
 ### `0x02` — `DATA_CHUNK` (Server → Client)
 Plaintext payload is the raw slice of the 4,096-byte logical block at `lba`:

@@ -11,6 +11,7 @@ use std::time::Instant;
 use crate::crypto::{server_process_handshake, IdentityKey, OpenError, SessionCrypto};
 use crate::metrics::{MetricsSnapshot, ServerMetrics};
 use crate::net::{RecvBatch, SendBatch, UdpBatchSocket};
+use crate::pacer::TokenBucketPacer;
 use crate::protocol::{
     chunk_range, decode_read_req, encode_write_ack, DriveCatalogEntry, HandshakeBody, Header,
     MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_MULTI_DRIVE_CATALOG, CAP_O_DIRECT_ACTIVE,
@@ -24,7 +25,6 @@ use crate::storage::{
 };
 
 const MAX_SESSIONS: usize = 16;
-const READ_SCRATCH_BLOCKS: usize = 32;
 const READ_FLUSH_STRIDE_BLOCKS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -49,6 +49,7 @@ pub struct ServerConfig {
     pub allow_mounted: bool,
     pub allow_buffered_fallback: bool,
     pub metrics_interval_ms: u64,
+    pub max_mbps: u32,
     pub quiet: bool,
 }
 
@@ -129,9 +130,10 @@ pub fn run_server(
     let sock = UdpBatchSocket::bind(config.bind_addr)
         .map_err(|e| format!("failed to bind UDP {}: {e}", config.bind_addr))?;
     let bound_addr = sock.local_addr();
+    let mut pacer = TokenBucketPacer::new(config.max_mbps);
 
     if !config.quiet {
-        print_startup_banner(&identity, &sock, bound_addr, &drives);
+        print_startup_banner(&identity, &sock, bound_addr, &drives, config.max_mbps);
     }
 
     if let Some(tx) = ready_tx {
@@ -163,7 +165,6 @@ pub fn run_server(
     let mut send_batch = SendBatch::new();
     let mut metrics = ServerMetrics::new();
     let mut fallback_block = AlignedBlock::zeroed();
-    let mut read_scratch = vec![AlignedBlock::zeroed(); READ_SCRATCH_BLOCKS];
     let mut batch_read_reqs: Vec<(SocketAddr, u32, u32, u16)> = Vec::with_capacity(64);
     let mut batch_dup_write_acks: Vec<(SocketAddr, u32)> = Vec::with_capacity(64);
 
@@ -255,10 +256,13 @@ pub fn run_server(
                                 active_drive.drive_id, active_drive.label
                             );
                         }
-                        if send_batch.enqueue_copy(&sock, peer, &resp_bytes).is_err() {
+                        if send_batch
+                            .enqueue_copy(&sock, peer, &resp_bytes, &mut pacer)
+                            .is_err()
+                        {
                             metrics.total.auth_failures += 1;
                         } else {
-                            let _ = send_batch.flush(&sock);
+                            let _ = send_batch.flush(&sock, &mut pacer);
                         }
                     }
                     Err(_) => {
@@ -301,13 +305,13 @@ pub fn run_server(
                     handle_read_req(
                         &sock,
                         &mut send_batch,
+                        &mut pacer,
                         peer,
                         sess,
                         drive,
                         dec_hdr.seq_id,
                         dec_hdr.lba,
                         block_count,
-                        &mut read_scratch,
                         &mut metrics.total,
                     );
                 }
@@ -318,6 +322,7 @@ pub fn run_server(
                     handle_nack_bitmap(
                         &sock,
                         &mut send_batch,
+                        &mut pacer,
                         peer,
                         sess,
                         drive,
@@ -332,6 +337,7 @@ pub fn run_server(
                     handle_write_chunk(
                         &sock,
                         &mut send_batch,
+                        &mut pacer,
                         peer,
                         sess,
                         drive,
@@ -348,7 +354,7 @@ pub fn run_server(
             }
         }
 
-        let _ = send_batch.flush(&sock);
+        let _ = send_batch.flush(&sock, &mut pacer);
 
         if let Some(ref shared) = shared_metrics {
             if let Ok(mut guard) = shared.lock() {
@@ -372,6 +378,7 @@ pub fn run_server(
 fn send_block_chunks(
     sock: &UdpBatchSocket,
     send_batch: &mut SendBatch,
+    pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     crypto: &mut SessionCrypto,
     seq: u32,
@@ -389,7 +396,7 @@ fn send_block_chunks(
         } else {
             0
         };
-        let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) else {
+        let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer, pacer) else {
             return false;
         };
         let Ok(pkt_len) = crypto.seal_frame_into(
@@ -407,7 +414,7 @@ fn send_block_chunks(
         stats.data_chunks_sent += 1;
     }
     if block_ordinal == 0 || (block_ordinal + 1).is_multiple_of(READ_FLUSH_STRIDE_BLOCKS) {
-        let _ = send_batch.flush(sock);
+        let _ = send_batch.flush(sock, pacer);
     }
     true
 }
@@ -416,17 +423,16 @@ fn send_block_chunks(
 fn handle_read_req(
     sock: &UdpBatchSocket,
     send_batch: &mut SendBatch,
+    pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
     drive: &ExportedDrive,
     base_seq: u32,
     base_lba: u32,
     block_count: u16,
-    read_scratch: &mut [AlignedBlock],
     stats: &mut MetricsSnapshot,
 ) {
     let total_blocks = drive.device.total_blocks();
-    let max_scratch = read_scratch.len().max(1);
     let req_blocks = block_count as usize;
     let mut b = 0usize;
 
@@ -443,6 +449,7 @@ fn handle_read_req(
             if !send_block_chunks(
                 sock,
                 send_batch,
+                pacer,
                 peer,
                 &mut sess.crypto,
                 seq,
@@ -458,7 +465,7 @@ fn handle_read_req(
         }
 
         let mut run_len = 0usize;
-        while b + run_len < req_blocks && run_len < max_scratch {
+        while b + run_len < req_blocks && run_len < MAX_WINDOW_BLOCKS {
             let Some(run_lba) = base_lba.checked_add((b + run_len) as u32) else {
                 break;
             };
@@ -475,33 +482,34 @@ fn handle_read_req(
             break;
         }
 
-        if drive
-            .device
-            .read_blocks_contiguous(lba, &mut read_scratch[..run_len])
+        if sess
+            .tx_ring
+            .read_contiguous_from(seq, lba, run_len, |bufs| {
+                drive.device.read_blocks_scatter(lba, bufs)
+            })
             .is_err()
         {
             break;
         }
 
-        for (k, blk) in read_scratch[..run_len].iter().enumerate() {
+        for k in 0..run_len {
             let cur_b = b + k;
             let cur_lba = lba + k as u32;
             let cur_seq = base_seq.wrapping_add(cur_b as u32);
-            {
-                let slot_buf = sess.tx_ring.prepare_slot(cur_seq, cur_lba);
-                *slot_buf = *blk;
-                sess.tx_ring.commit(cur_seq, cur_lba);
-            }
+            let Some(slot) = sess.tx_ring.get(cur_seq) else {
+                continue;
+            };
             stats.bytes_read += BLOCK_SIZE as u64;
             stats.blocks_read += 1;
             if !send_block_chunks(
                 sock,
                 send_batch,
+                pacer,
                 peer,
                 &mut sess.crypto,
                 cur_seq,
                 cur_lba,
-                blk,
+                &slot.block,
                 cur_b,
                 stats,
             ) {
@@ -512,13 +520,14 @@ fn handle_read_req(
         b += run_len;
     }
 
-    let _ = send_batch.flush(sock);
+    let _ = send_batch.flush(sock, pacer);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_nack_bitmap(
     sock: &UdpBatchSocket,
     send_batch: &mut SendBatch,
+    pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
     drive: &ExportedDrive,
@@ -561,7 +570,7 @@ fn handle_nack_bitmap(
             (lba, &fallback_block.data[off..off + len])
         };
 
-        let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) else {
+        let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer, pacer) else {
             return;
         };
         let Ok(pkt_len) = sess.crypto.seal_frame_into(
@@ -584,6 +593,7 @@ fn handle_nack_bitmap(
 fn handle_write_chunk(
     sock: &UdpBatchSocket,
     send_batch: &mut SendBatch,
+    pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     sess: &mut ClientSession,
     drive: &ExportedDrive,
@@ -596,13 +606,14 @@ fn handle_write_chunk(
         send_write_ack(
             sock,
             send_batch,
+            pacer,
             peer,
             &mut sess.crypto,
             hdr.seq_id,
             hdr.lba,
             WriteAckStatus::ReadOnly,
         );
-        let _ = send_batch.flush(sock);
+        let _ = send_batch.flush(sock, pacer);
         return;
     }
 
@@ -610,13 +621,14 @@ fn handle_write_chunk(
         send_write_ack(
             sock,
             send_batch,
+            pacer,
             peer,
             &mut sess.crypto,
             hdr.seq_id,
             hdr.lba,
             WriteAckStatus::OutOfRange,
         );
-        let _ = send_batch.flush(sock);
+        let _ = send_batch.flush(sock, pacer);
         return;
     }
 
@@ -631,17 +643,18 @@ fn handle_write_chunk(
                 send_write_ack(
                     sock,
                     send_batch,
+                    pacer,
                     peer,
                     &mut sess.crypto,
                     hdr.seq_id,
                     lba,
                     status,
                 );
-                let _ = send_batch.flush(sock);
+                let _ = send_batch.flush(sock, pacer);
             }
         }
         WriteChunkOutcome::MissingChunks(bm) => {
-            if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) {
+            if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer, pacer) {
                 if let Ok(len) = sess.crypto.seal_frame_into(
                     MsgType::NackBitmap,
                     0,
@@ -654,7 +667,7 @@ fn handle_write_chunk(
                     send_batch.commit_slot(slot_idx, len);
                 }
             }
-            let _ = send_batch.flush(sock);
+            let _ = send_batch.flush(sock, pacer);
         }
         WriteChunkOutcome::Complete { lba, sync_flush } => {
             let status = if let Some(blk) = sess.write_reassembler.block_for_commit(hdr.seq_id) {
@@ -683,20 +696,23 @@ fn handle_write_chunk(
             send_write_ack(
                 sock,
                 send_batch,
+                pacer,
                 peer,
                 &mut sess.crypto,
                 hdr.seq_id,
                 lba,
                 status,
             );
-            let _ = send_batch.flush(sock);
+            let _ = send_batch.flush(sock, pacer);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_write_ack(
     sock: &UdpBatchSocket,
     send_batch: &mut SendBatch,
+    pacer: &mut TokenBucketPacer,
     peer: SocketAddr,
     crypto: &mut SessionCrypto,
     seq_id: u32,
@@ -704,7 +720,7 @@ fn send_write_ack(
     status: WriteAckStatus,
 ) {
     let payload = encode_write_ack(status);
-    if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer) {
+    if let Ok((out_buf, slot_idx)) = send_batch.alloc_slot(sock, peer, pacer) {
         if let Ok(len) = crypto.seal_frame_into(
             MsgType::WriteAck,
             0,
@@ -724,12 +740,19 @@ fn print_startup_banner(
     sock: &UdpBatchSocket,
     bound_addr: SocketAddr,
     drives: &[ExportedDrive],
+    max_mbps: u32,
 ) {
     let buf_rep = sock.buf_report();
+    let pace_str = if max_mbps == 0 {
+        "uncapped".to_string()
+    } else {
+        format!("{max_mbps} Mbps ({:.1} MB/s)", max_mbps as f64 / 8.0)
+    };
     println!("============================================================");
     println!(" Wireless Block Bridge Server (WBLK v{PROTOCOL_VERSION})");
     println!("============================================================");
     println!(" Listen UDP   : {bound_addr}");
+    println!(" TX Pacing    : {pace_str}");
     println!(" Identity Key : {}", identity.path().display());
     println!(" Pin PubKey   : {}", identity.public_key_base64());
     println!(

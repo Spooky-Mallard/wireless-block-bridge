@@ -18,7 +18,9 @@ pub const GCM_NONCE_SIZE: usize = 12;
 pub const NONCE_PREFIX_SIZE: usize = 4;
 pub const MAX_UDP_PAYLOAD: usize = HEADER_SIZE + CHUNK0_SIZE + GCM_TAG_SIZE; // 1,408 B
 
+pub const DEFAULT_WINDOW_BLOCKS: usize = 64;
 pub const MAX_WINDOW_BLOCKS: usize = 128;
+pub const DEFAULT_MAX_MBPS: u32 = 240;
 pub const SERVER_RING_BLOCKS: usize = 256;
 pub const REPLAY_WINDOW_PACKETS: u64 = 256;
 pub const MAX_NACK_BITMAP_BYTES: usize = 48; // ceil(128 * 3 / 8)

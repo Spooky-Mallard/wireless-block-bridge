@@ -3,7 +3,8 @@
 //! directly into/from slots without intermediate copies.
 
 use crate::protocol::{
-    chunk_range, NackBitmap, WriteAckStatus, CHUNKS_PER_BLOCK, FLAG_SYNC_FLUSH, SERVER_RING_BLOCKS,
+    chunk_range, NackBitmap, WriteAckStatus, CHUNKS_PER_BLOCK, FLAG_SYNC_FLUSH, MAX_WINDOW_BLOCKS,
+    SERVER_RING_BLOCKS,
 };
 use crate::storage::AlignedBlock;
 
@@ -72,6 +73,55 @@ impl TxRingBuffer {
         for slot in self.slots.iter_mut() {
             slot.valid = false;
         }
+    }
+
+    /// Reads `count` contiguous blocks (`count <= MAX_WINDOW_BLOCKS < SERVER_RING_BLOCKS`)
+    /// directly into the ring slots `[base_seq .. base_seq + count)` with zero slot aliasing.
+    pub fn read_contiguous_from<E, F>(
+        &mut self,
+        base_seq: u32,
+        base_lba: u32,
+        count: usize,
+        read_fn: F,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(&mut [&mut AlignedBlock]) -> Result<(), E>,
+    {
+        if count == 0 {
+            return Ok(());
+        }
+        debug_assert!(count <= MAX_WINDOW_BLOCKS && MAX_WINDOW_BLOCKS < SERVER_RING_BLOCKS);
+
+        let start_idx = Self::index(base_seq);
+        let first_len = (SERVER_RING_BLOCKS - start_idx).min(count);
+        let wrap_len = count - first_len;
+
+        let (front, back) = self.slots.split_at_mut(start_idx);
+        let mut ptrs: Vec<&mut AlignedBlock> = Vec::with_capacity(count);
+
+        for (offset, slot) in back[..first_len].iter_mut().enumerate() {
+            slot.valid = false;
+            slot.seq_id = base_seq.wrapping_add(offset as u32);
+            slot.lba = base_lba + offset as u32;
+            ptrs.push(&mut slot.block);
+        }
+        for (offset, slot) in front[..wrap_len].iter_mut().enumerate() {
+            let b = first_len + offset;
+            slot.valid = false;
+            slot.seq_id = base_seq.wrapping_add(b as u32);
+            slot.lba = base_lba + b as u32;
+            ptrs.push(&mut slot.block);
+        }
+
+        read_fn(&mut ptrs)?;
+        drop(ptrs);
+
+        for b in 0..count {
+            let seq = base_seq.wrapping_add(b as u32);
+            let lba = base_lba + b as u32;
+            self.commit(seq, lba);
+        }
+        Ok(())
     }
 }
 
@@ -346,5 +396,24 @@ mod tests {
                 sync_flush: false
             }
         ));
+    }
+
+    #[test]
+    fn tx_ring_read_contiguous_wraps_cleanly() {
+        let mut ring = TxRingBuffer::new();
+        ring.read_contiguous_from::<(), _>(240, 1000, 64, |bufs| {
+            assert_eq!(bufs.len(), 64);
+            for (i, b) in bufs.iter_mut().enumerate() {
+                b.data.fill((i as u8).wrapping_add(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        for i in 0..64u32 {
+            let slot = ring.get(240 + i).expect("wrapped slot must be valid");
+            assert_eq!(slot.lba, 1000 + i);
+            assert_eq!(slot.block.data[0], (i as u8).wrapping_add(1));
+        }
     }
 }

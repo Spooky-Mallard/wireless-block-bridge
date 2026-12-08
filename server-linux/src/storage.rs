@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::BLOCK_SIZE;
+use crate::protocol::{BLOCK_SIZE, MAX_WINDOW_BLOCKS};
 
 /// Linux x86_64 `BLKGETSIZE64` (`_IOR(0x12, 114, size_t)`).
 const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
@@ -471,6 +471,77 @@ impl BlockDevice {
                 )));
             }
             done += n as usize;
+        }
+        Ok(())
+    }
+
+    /// Reads `bufs.len()` contiguous blocks starting at `start_lba` directly into
+    /// 4,096-byte aligned buffers using a single `O_DIRECT` `preadv()` syscall when possible.
+    pub fn read_blocks_scatter(
+        &self,
+        start_lba: u32,
+        bufs: &mut [&mut AlignedBlock],
+    ) -> Result<(), StorageError> {
+        if bufs.is_empty() {
+            return Ok(());
+        }
+        let total_blocks_req = bufs.len();
+        let end_lba = (start_lba as u64).saturating_add(total_blocks_req as u64);
+        if end_lba > self.total_blocks {
+            return Err(StorageError::OutOfRange {
+                lba: start_lba.saturating_add(total_blocks_req as u32 - 1),
+                total_blocks: self.total_blocks,
+            });
+        }
+        if total_blocks_req == 1 {
+            return self.read_block(start_lba, bufs[0]);
+        }
+
+        let mut iovs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; MAX_WINDOW_BLOCKS];
+
+        let mut done_blocks = 0usize;
+        while done_blocks < total_blocks_req {
+            let rem_blocks = (total_blocks_req - done_blocks).min(MAX_WINDOW_BLOCKS);
+            for i in 0..rem_blocks {
+                iovs[i].iov_base = bufs[done_blocks + i].data.as_mut_ptr() as *mut libc::c_void;
+                iovs[i].iov_len = BLOCK_SIZE;
+            }
+            let offset = ((start_lba as u64) + (done_blocks as u64)) * (BLOCK_SIZE as u64);
+            let n = unsafe {
+                libc::preadv(
+                    self.fd,
+                    iovs.as_ptr(),
+                    rem_blocks as libc::c_int,
+                    offset as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(StorageError::Io(err));
+            }
+            if n == 0 {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during O_DIRECT preadv",
+                )));
+            }
+            let bytes = n as usize;
+            if bytes % BLOCK_SIZE == 0 {
+                done_blocks += bytes / BLOCK_SIZE;
+            } else {
+                // Rare sub-block partial read: finish remaining blocks individually with read_block.
+                done_blocks += bytes / BLOCK_SIZE;
+                for i in done_blocks..total_blocks_req {
+                    self.read_block(start_lba + i as u32, bufs[i])?;
+                }
+                break;
+            }
         }
         Ok(())
     }

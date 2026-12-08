@@ -15,13 +15,13 @@ use crate::net::WblkUdpSocket;
 use crate::protocol::{
     chunk_range, decode_write_ack, encode_read_req, AlignedBlock, HandshakeBody, MsgType,
     NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE, CAP_READ_ONLY, CHUNKS_PER_BLOCK,
-    FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
+    DEFAULT_WINDOW_BLOCKS, FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
 };
 use crate::storage::{BlockStore, ClientError, ClientStats, DriveInfo};
 use crate::window::{ChunkInsertResult, ReadWindow};
 
 const MAX_WRITE_BATCH_BLOCKS: usize = 64;
-const DEFAULT_CLIENT_WINDOW_BLOCKS: usize = 32;
+const DEFAULT_CLIENT_WINDOW_BLOCKS: usize = DEFAULT_WINDOW_BLOCKS;
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {

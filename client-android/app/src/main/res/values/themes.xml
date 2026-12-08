@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Wblk" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0E1116</item>
+        <item name="android:navigationBarColor">#12161D</item>
+        <item name="android:windowBackground">#0E1116</item>
+    </style>
+</resources>

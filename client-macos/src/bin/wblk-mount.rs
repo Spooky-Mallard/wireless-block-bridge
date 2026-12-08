@@ -17,9 +17,11 @@ use clap::{Parser, ValueEnum};
 use wblk_client::client::{ClientConfig, WblkClient};
 use wblk_client::crypto::parse_pubkey_base64;
 use wblk_client::known_servers::KnownServers;
-use wblk_client::nfs::{mount_macos_nfs, unmount_macos_nfs, NfsLoopbackServer};
+use wblk_client::nfs::{mount_macos_nfs, unmount_macos_nfs, ActiveNfsMode, NfsLoopbackServer, NfsMountMode};
 use wblk_client::prefetch::PrefetchBlockStore;
-use wblk_client::protocol::{DEFAULT_PORT, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY};
+use wblk_client::protocol::{
+    DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+};
 use wblk_client::storage::{BlockStore, DriveInfo};
 
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -32,6 +34,23 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 enum MountBackend {
     Nfs,
     Fuse,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMountMode {
+    Auto,
+    Ntfs,
+    Raw,
+}
+
+impl From<CliMountMode> for NfsMountMode {
+    fn from(m: CliMountMode) -> Self {
+        match m {
+            CliMountMode::Auto => NfsMountMode::Auto,
+            CliMountMode::Ntfs => NfsMountMode::Ntfs,
+            CliMountMode::Raw => NfsMountMode::Raw,
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -92,12 +111,16 @@ struct Cli {
     #[arg(long = "read-only")]
     read_only: bool,
 
-    /// Disable the 32-block sequential read-ahead prefetcher
+    /// Disable the 64-block sequential read-ahead prefetcher
     #[arg(long = "no-prefetch")]
     no_prefetch: bool,
 
+    /// Mount mode: 'auto' uses direct userspace NTFS for RO (bypassing Tuxera/diskimagesiod) & hardened raw for RW
+    #[arg(long = "mode", value_enum, default_value_t = CliMountMode::Auto)]
+    mode: CliMountMode,
+
     /// Max blocks in flight per window (1..=128)
-    #[arg(long = "window", default_value_t = 32)]
+    #[arg(long = "window", default_value_t = DEFAULT_WINDOW_BLOCKS)]
     window: usize,
 }
 
@@ -279,7 +302,7 @@ fn main() {
 
             let info = client.info();
             let store = wrap_store(client, cli.no_prefetch);
-            let nfs = match NfsLoopbackServer::start(Arc::clone(&store), 0) {
+            let nfs = match NfsLoopbackServer::start_with_mode(Arc::clone(&store), 0, cli.mode.into()) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to start NFSv3 server for drive {}: {e}", info.drive_id);
@@ -290,12 +313,14 @@ fn main() {
             let dir_name = unique_dir_name(&info.display_dir_name(), &mut used_names, info.drive_id);
             let mp = cli.mountpoint.join(&dir_name);
             let port = nfs.port();
+            let active_mode = nfs.active_mode();
+            let eff_ro = nfs.is_read_only();
             let img_path = mp.join(nfs.img_name());
 
             let mounted = if cli.no_auto_mount {
                 false
             } else {
-                match mount_macos_nfs(port, &mp, info.read_only) {
+                match mount_macos_nfs(port, &mp, eff_ro) {
                     Ok(()) => true,
                     Err(e) => {
                         eprintln!("Auto-mount failed at {}: {e}", mp.display());
@@ -308,14 +333,17 @@ fn main() {
             };
 
             println!(
-                " Drive {:>2}     : {} | {:.2} GiB | {} | 127.0.0.1:{port} -> {}",
+                " Drive {:>2}     : {} | {:.2} GiB | {} | {} | 127.0.0.1:{port} -> {}",
                 info.drive_id,
                 info.label,
                 (info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
-                if info.read_only { "RO" } else { "RW" },
+                if eff_ro { "RO" } else { "RW" },
+                if active_mode == ActiveNfsMode::Ntfs { "Direct NTFS" } else { "Raw Image" },
                 mp.display()
             );
-            println!("   Image      : {}", img_path.display());
+            if active_mode == ActiveNfsMode::Raw {
+                println!("   Image      : {}", img_path.display());
+            }
 
             shares.push(MountedShare {
                 info,
@@ -327,7 +355,7 @@ fn main() {
         }
     } else {
         let store = wrap_store(first_client, cli.no_prefetch);
-        let nfs = match NfsLoopbackServer::start(Arc::clone(&store), cli.port) {
+        let nfs = match NfsLoopbackServer::start_with_mode(Arc::clone(&store), cli.port, cli.mode.into()) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("Failed to start NFSv3 loopback server: {e}");
@@ -335,17 +363,19 @@ fn main() {
             }
         };
         let port = nfs.port();
+        let active_mode = nfs.active_mode();
+        let eff_ro = nfs.is_read_only();
         let img_path = cli.mountpoint.join(nfs.img_name());
 
         let mounted = if cli.no_auto_mount {
-            let ro_flag = if first_info.read_only { ",rdonly" } else { "" };
+            let ro_flag = if eff_ro { ",rdonly" } else { "" };
             println!(
-                " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=262144,wsize=131072,soft,timeo=50{ro_flag} 127.0.0.1:/ \"{}\"",
+                " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,hard,intr,timeo=300,retrans=5{ro_flag} 127.0.0.1:/ \"{}\"",
                 cli.mountpoint.display()
             );
             false
         } else {
-            match mount_macos_nfs(port, &cli.mountpoint, first_info.read_only) {
+            match mount_macos_nfs(port, &cli.mountpoint, eff_ro) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("Auto-mount failed: {e}");
@@ -357,19 +387,26 @@ fn main() {
         };
 
         println!(
-            " Active Drive : id={} ({}) | {:.2} GiB | {} | ReadAhead={}",
+            " Active Drive : id={} ({}) | {:.2} GiB | {} | Mode={} | ReadAhead={}",
             first_info.drive_id,
             first_info.label,
             (first_info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
-            if first_info.read_only { "RO" } else { "RW" },
+            if eff_ro { "RO" } else { "RW" },
+            if active_mode == ActiveNfsMode::Ntfs {
+                "Direct Userspace NTFS (zero Tuxera/diskimagesiod)"
+            } else {
+                "Hardened Raw Block Image"
+            },
             !cli.no_prefetch
         );
         println!(" Backend      : NFSv3 Loopback (127.0.0.1:{port})");
-        println!(" Exposed File : {}", img_path.display());
-        println!(
-            " Raw Disk Tip : hdiutil attach -imagekey diskimage-class=CRawDiskImage \"{}\"",
-            img_path.display()
-        );
+        if active_mode == ActiveNfsMode::Raw {
+            println!(" Exposed File : {}", img_path.display());
+            println!(
+                " Raw Disk Tip : hdiutil attach -imagekey diskimage-class=CRawDiskImage \"{}\"",
+                img_path.display()
+            );
+        }
         if mounted {
             println!(" Mounted At   : {}", cli.mountpoint.display());
         }

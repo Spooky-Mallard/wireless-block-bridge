@@ -8,7 +8,7 @@ final class WblkController: ObservableObject {
     @Published var serverAddress: String = "192.168.100.118:9876"
     @Published var serverPubkeyInput: String = ""
     @Published var tofuEnabled: Bool = true
-    @Published var windowBlocks: Int = 32
+    @Published var windowBlocks: Int = 64
     @Published var mountBaseDir: String = (NSHomeDirectory() as NSString).appendingPathComponent("mnt/wblk")
 
     @Published var isScanning: Bool = false
@@ -24,7 +24,7 @@ final class WblkController: ObservableObject {
     @Published var isBenchmarking: Bool = false
     @Published var benchDriveId: Int = 0
     @Published var benchSizeMB: Int = 16
-    @Published var benchWindow: Int = 32
+    @Published var benchWindow: Int = 64
     @Published var benchReadOnly: Bool = true
     @Published var benchPrefetch: Bool = true
     @Published var benchResults: [BenchPhaseResult] = []
@@ -328,12 +328,22 @@ final class WblkController: ObservableObject {
                 }
             }
 
-            // Otherwise check raw NFS loopback mounts
+            // Check raw NFS or direct userspace NTFS loopback mounts
             if let nfsMp = snapshot.nfsMountpoints.first(where: { mp in
                 mp == expectedMp || (mp as NSString).lastPathComponent == drive.sanitizedBaseName
             }) {
                 let img = (nfsMp as NSString).appendingPathComponent(expectedImgName)
-                drives[idx].status = .loopbackOnly(mountpoint: nfsMp, imgPath: img)
+                if FileManager.default.fileExists(atPath: img) {
+                    drives[idx].status = .loopbackOnly(mountpoint: nfsMp, imgPath: img)
+                } else {
+                    drives[idx].status = .mountedVolume(
+                        device: "wblk-ntfs",
+                        volumePath: nfsMp,
+                        loopbackPath: nfsMp,
+                        readOnly: true
+                    )
+                    drives[idx].mountReadOnly = true
+                }
             } else {
                 if case .error = drives[idx].status {
                     // keep explicit error until user clears or retries
@@ -381,6 +391,7 @@ final class WblkController: ObservableObject {
             var args = [
                 "--server", targetAddr,
                 "--drive-id", String(drive.id),
+                "--mode", "auto",
                 "--window", String(windowBlocks),
                 "--mountpoint", mp,
             ]
@@ -458,7 +469,15 @@ final class WblkController: ObservableObject {
             }
         }
 
-        // Now attach the raw image into /Volumes via hdiutil (35s watchdog so UI never hangs)
+        // If raw .img exists, attach via hdiutil; otherwise direct userspace NTFS is already live at `mp`.
+        if !FileManager.default.fileExists(atPath: imgPath) {
+            log(.ok, source: drive.label, "Direct userspace NTFS mounted at \(mp) (bypassing Tuxera & diskimagesiod)")
+            mountingDriveIds.remove(drive.id)
+            await refreshSystemMounts()
+            return
+        }
+
+        // Attach raw image into /Volumes via hdiutil (35s watchdog so UI never hangs)
         var hdiArgs = ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-noverify"]
         if readOnly { hdiArgs.append("-readonly") }
         hdiArgs.append(imgPath)

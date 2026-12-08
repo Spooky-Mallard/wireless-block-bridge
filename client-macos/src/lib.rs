@@ -1,11 +1,7 @@
-pub mod client;
-pub mod crypto;
+pub use wblk_core::{
+    client, crypto, known_servers, net, ntfs_fs, prefetch, protocol, storage, window,
+};
+
 #[cfg(feature = "fuse")]
 pub mod fuse_backend;
-pub mod known_servers;
-pub mod net;
 pub mod nfs;
-pub mod prefetch;
-pub mod protocol;
-pub mod storage;
-pub mod window;

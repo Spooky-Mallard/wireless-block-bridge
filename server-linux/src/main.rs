@@ -7,7 +7,7 @@ use std::sync::Arc;
 use clap::Parser;
 
 use wblk_server::crypto::IdentityKey;
-use wblk_server::protocol::DEFAULT_PORT;
+use wblk_server::protocol::{DEFAULT_MAX_MBPS, DEFAULT_PORT};
 use wblk_server::server::{run_server, ServerConfig, TargetSpec};
 use wblk_server::storage::discover_local_drives;
 
@@ -62,6 +62,10 @@ struct Cli {
     /// Throughput metrics print interval in milliseconds (0 disables)
     #[arg(long = "metrics-interval-ms", default_value_t = 2000)]
     metrics_interval_ms: u64,
+
+    /// Server TX rate limit in Mbps via token bucket (0 = uncapped)
+    #[arg(long = "max-mbps", default_value_t = DEFAULT_MAX_MBPS)]
+    max_mbps: u32,
 }
 
 fn main() {
@@ -124,6 +128,7 @@ fn main() {
         allow_mounted: cli.allow_mounted,
         allow_buffered_fallback: cli.allow_buffered_fallback,
         metrics_interval_ms: cli.metrics_interval_ms,
+        max_mbps: cli.max_mbps,
         quiet: false,
     };
 

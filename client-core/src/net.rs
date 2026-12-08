@@ -1,6 +1,7 @@
 //! macOS UDP socket wrapper with `kern.ipc.maxsockbuf`-aware `SO_RCVBUF`/`SO_SNDBUF`
 //! tuning, non-blocking burst drain, and `poll(2)` sub-millisecond wakeup.
 
+#[cfg(target_os = "macos")]
 use std::ffi::CStr;
 use std::io;
 use std::mem::size_of;

@@ -22,7 +22,7 @@ use wblk_client::crypto::{
     MockServerIdentity, OpenError, PersistentIdentityKey, SessionCrypto,
 };
 use wblk_client::known_servers::{KnownServers, PinError};
-use wblk_client::nfs::{NfsLoopbackServer, XdrEnc};
+use wblk_client::nfs::{ActiveNfsMode, NfsLoopbackServer, NfsMountMode, XdrEnc};
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{
     chunk_range, decode_read_req, encode_write_ack, AlignedBlock, DriveCatalogEntry, HandshakeBody,
@@ -838,4 +838,38 @@ fn persistent_identity_key_roundtrip() {
     assert_eq!(k1.public_key_bytes(), k2.public_key_bytes());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nfsv3_mode_selection_auto_and_ntfs_guard() {
+    let srv = MockServer::start(128);
+    let ks_path = temp_known_path("nfs-mode");
+
+    // 1. Read-write Auto mode -> stays in hardened Raw mode
+    let mut cfg_rw = ClientConfig::new(srv.addr);
+    cfg_rw.server_pubkey = Some(srv.identity_pk);
+    cfg_rw.known_servers_path = ks_path.clone();
+    let client_rw = Arc::new(WblkClient::connect(cfg_rw).unwrap());
+    let store_rw: Arc<dyn BlockStore> = Arc::new(PrefetchBlockStore::new(client_rw));
+    let mut nfs_rw = NfsLoopbackServer::start_with_mode(Arc::clone(&store_rw), 0, NfsMountMode::Auto).unwrap();
+    assert_eq!(nfs_rw.active_mode(), ActiveNfsMode::Raw);
+    assert!(!nfs_rw.is_read_only());
+    nfs_rw.stop();
+
+    // 2. Read-only Auto mode on non-NTFS volume -> gracefully falls back to Raw (RO)
+    let mut cfg_ro = ClientConfig::new(srv.addr);
+    cfg_ro.server_pubkey = Some(srv.identity_pk);
+    cfg_ro.known_servers_path = ks_path.clone();
+    cfg_ro.force_read_only = true;
+    let client_ro = Arc::new(WblkClient::connect(cfg_ro).unwrap());
+    let store_ro: Arc<dyn BlockStore> = Arc::new(PrefetchBlockStore::new(client_ro));
+    let mut nfs_auto_ro = NfsLoopbackServer::start_with_mode(Arc::clone(&store_ro), 0, NfsMountMode::Auto).unwrap();
+    assert_eq!(nfs_auto_ro.active_mode(), ActiveNfsMode::Raw);
+    assert!(nfs_auto_ro.is_read_only());
+    nfs_auto_ro.stop();
+
+    // 3. Explicit Ntfs mode on non-NTFS volume -> fails closed with InvalidData error
+    assert!(NfsLoopbackServer::start_with_mode(Arc::clone(&store_ro), 0, NfsMountMode::Ntfs).is_err());
+
+    let _ = std::fs::remove_file(&ks_path);
 }

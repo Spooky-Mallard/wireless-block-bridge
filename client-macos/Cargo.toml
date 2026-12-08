@@ -25,6 +25,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 ring = "0.17"
+wblk-core = { path = "../client-core" }
 fuser = { version = "0.14", optional = true }
 
 [features]

@@ -16,8 +16,8 @@ use wblk_client::client::{ClientConfig, WblkClient};
 use wblk_client::crypto::parse_pubkey_base64;
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{
-    AlignedBlock, BLOCK_SIZE, CHUNKS_PER_BLOCK, DEFAULT_PORT, DRIVE_FLAG_O_DIRECT,
-    DRIVE_FLAG_READ_ONLY,
+    AlignedBlock, BLOCK_SIZE, CHUNKS_PER_BLOCK, DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS,
+    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
 };
 use wblk_client::storage::{BlockStore, ClientStats};
 
@@ -68,7 +68,7 @@ struct Cli {
     rand_1m_ops: usize,
 
     /// Sliding window size in blocks (1..=128)
-    #[arg(long = "window", default_value_t = 32)]
+    #[arg(long = "window", default_value_t = DEFAULT_WINDOW_BLOCKS)]
     window: usize,
 
     /// Skip write benchmarks (safe read-only mode)
