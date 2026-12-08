@@ -43,6 +43,7 @@ install -m 0755 "$SERVER_BIN" "${STAGE_DIR}/usr/local/bin/wblk-server"
 install -m 0755 "$HELPER_BIN" "${STAGE_DIR}/usr/local/bin/wblk-gui-helper"
 install -m 0755 "${GUI_DIR}/ui/wblk_gui.py" "${STAGE_DIR}/usr/local/bin/wblk-server-gui"
 install -m 0755 "${SERVER_DIR}/scripts/setup_net.sh" "${STAGE_DIR}/usr/local/share/wireless-block-bridge/setup_net.sh"
+install -m 0755 "${SERVER_DIR}/scripts/launch_file_share.sh" "${STAGE_DIR}/usr/local/share/wireless-block-bridge/launch_file_share.sh"
 install -m 0644 "${GUI_DIR}/assets/style.css" "${STAGE_DIR}/usr/local/share/wireless-block-bridge/style.css"
 install -m 0644 "${GUI_DIR}/assets/wireless-block-bridge.desktop" "${STAGE_DIR}/usr/share/applications/wireless-block-bridge.desktop"
 install -m 0644 "${GUI_DIR}/assets/wireless-block-bridge.png" "${STAGE_DIR}/usr/share/icons/hicolor/256x256/apps/wireless-block-bridge.png"
@@ -58,7 +59,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Spooky-Mallard <matthewmumbere@gmail.com>
-Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, libc6, libgcc-s1, iproute2
+Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, libc6, libgcc-s1, iproute2, util-linux
 Recommends: pkexec, wl-clipboard | xclip
 Homepage: https://github.com/Spooky-Mallard/wireless-block-bridge
 Description: Wireless Block Bridge (WBLK v1) Linux Server & GTK4 Console

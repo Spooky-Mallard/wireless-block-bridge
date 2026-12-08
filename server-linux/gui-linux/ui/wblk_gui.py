@@ -106,6 +106,7 @@ def load_prefs() -> dict[str, str]:
         "last_role": "host",
         "remote_endpoint": "192.168.100.118:9876",
         "host_port": "9876",
+        "host_mode": "share",
     }
     if PREFS_PATH.is_file():
         for line in PREFS_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -114,6 +115,8 @@ def load_prefs() -> dict[str, str]:
                 k, v = k.strip(), v.strip()
                 if k in prefs and v:
                     prefs[k] = v
+    if prefs["host_mode"] not in ("share", "devices", "image"):
+        prefs["host_mode"] = "share"
     return prefs
 
 
@@ -214,6 +217,7 @@ class WblkWindow(Adw.ApplicationWindow):
         self.lan_ip: str = initial_info.get("lan_ip", "127.0.0.1")
         self.server_bin: str | None = initial_info.get("wblk_server_bin")
         self.setup_net_script: str | None = initial_info.get("setup_net_script")
+        self.launch_file_share_script: str | None = initial_info.get("launch_file_share_script")
         self.identity_key_path: str = initial_info.get("identity_key_path", "")
         self.server_pubkey_b64: str = initial_info.get("pubkey_b64", "")
         self.net_buffers: dict[str, Any] = initial_info.get("net_buffers", {})
@@ -229,7 +233,7 @@ class WblkWindow(Adw.ApplicationWindow):
         self.remote_probe: dict[str, Any] | None = None
         self.bench_window_blocks = 64
         self.bench_transfer_mib = 16
-        self.host_mode = "devices"
+        self.host_mode = self.prefs.get("host_mode", "share")
         self.log_entries: deque[tuple[str, str, str, str]] = deque(maxlen=1500)
         self.log_filter_src = "All"
 
@@ -421,7 +425,7 @@ class WblkWindow(Adw.ApplicationWindow):
         h1 = Gtk.Label(label="Host Server & Local Drives", xalign=0.0)
         h1.add_css_class("wblk-title")
         sub = make_wrapping_lbl(
-            "Expose unmounted local SSD/HDD partitions or a sparse image over encrypted UDP.",
+            "Auto-mount any local or external USB drive in safe File Share (RW) mode, or expose raw block devices over encrypted UDP.",
             "wblk-subtitle",
         )
         page.append(h1)
@@ -498,14 +502,23 @@ class WblkWindow(Adw.ApplicationWindow):
         lbl_mode.add_css_class("wblk-caption")
         mode_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         mode_seg.add_css_class("linked")
-        self.mode_btn_devs = Gtk.ToggleButton(label="Local Drives")
+        self.mode_btn_share = Gtk.ToggleButton(label="File Share")
+        self.mode_btn_share.add_css_class("wblk-seg-btn")
+        self.mode_btn_devs = Gtk.ToggleButton(label="Raw Block")
         self.mode_btn_devs.add_css_class("wblk-seg-btn")
-        self.mode_btn_devs.set_active(True)
+        self.mode_btn_devs.set_group(self.mode_btn_share)
         self.mode_btn_img = Gtk.ToggleButton(label="Test Image")
         self.mode_btn_img.add_css_class("wblk-seg-btn")
-        self.mode_btn_img.set_group(self.mode_btn_devs)
+        self.mode_btn_img.set_group(self.mode_btn_share)
+
+        self.mode_btn_share.set_active(self.host_mode == "share")
+        self.mode_btn_devs.set_active(self.host_mode == "devices")
+        self.mode_btn_img.set_active(self.host_mode == "image")
+
+        self.mode_btn_share.connect("toggled", lambda b: self._set_host_mode("share") if b.get_active() else None)
         self.mode_btn_devs.connect("toggled", lambda b: self._set_host_mode("devices") if b.get_active() else None)
         self.mode_btn_img.connect("toggled", lambda b: self._set_host_mode("image") if b.get_active() else None)
+        mode_seg.append(self.mode_btn_share)
         mode_seg.append(self.mode_btn_devs)
         mode_seg.append(self.mode_btn_img)
         col_mode.append(lbl_mode)
@@ -518,7 +531,7 @@ class WblkWindow(Adw.ApplicationWindow):
         ro_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ro_box.set_valign(Gtk.Align.CENTER)
         self.host_ro_switch = Gtk.Switch()
-        self.host_ro_switch.set_active(True)
+        self.host_ro_switch.set_active(self.host_mode != "share")
         self.host_ro_switch.set_valign(Gtk.Align.CENTER)
         self.host_ro_switch.connect("notify::active", lambda *_: self._refresh_local_drive_cards())
         ro_txt = Gtk.Label(label="Read-Only")
@@ -636,21 +649,29 @@ class WblkWindow(Adw.ApplicationWindow):
     def _set_host_mode(self, mode: str) -> None:
         self.host_mode = mode
         self.img_config_box.set_visible(mode == "image")
+        self._refresh_local_drive_cards()
 
     def _on_port_changed(self) -> None:
         port = self.host_port_entry.get_text().strip() or "9876"
         self.host_ep_label.set_label(f"{self.lan_ip}:{port}")
+
+    @staticmethod
+    def _drive_allowed_for_mode(d: dict[str, Any], mode: str) -> bool:
+        if mode == "share":
+            return bool(d.get("share_safe", False))
+        return d.get("protected_reason") is None
 
     def _refresh_local_drive_cards(self) -> None:
         clear_container(self.local_drives_flow)
         show_small = self.show_small_chk.get_active()
         ro_active = self.host_ro_switch.get_active()
         is_running = self.server_proc is not None
+        is_share = self.host_mode == "share"
 
         sel_count = sum(
             1
             for d in self.local_drives
-            if self.selected_drives.get(d["path"], False) and not d.get("protected_reason")
+            if self.selected_drives.get(d["path"], False) and self._drive_allowed_for_mode(d, self.host_mode)
         )
         self.inv_count_lbl.set_label(f"({sel_count} selected)")
 
@@ -660,9 +681,12 @@ class WblkWindow(Adw.ApplicationWindow):
             if not show_small and d["size_bytes"] < 1024 ** 3 and not selected:
                 continue
 
-            is_safe = d.get("protected_reason") is None
+            is_allowed = self._drive_allowed_for_mode(d, self.host_mode)
+            fstype = d.get("fstype") or ""
+            existing_mp = d.get("mountpoint") or ""
+
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            card.add_css_class("wblk-card-accent" if (is_safe and selected) else "wblk-card")
+            card.add_css_class("wblk-card-accent" if (is_allowed and selected) else "wblk-card")
             card.set_valign(Gtk.Align.START)
 
             row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -670,7 +694,13 @@ class WblkWindow(Adw.ApplicationWindow):
             name.add_css_class("wblk-subhead")
             name.set_hexpand(True)
             name.set_ellipsize(Pango.EllipsizeMode.END)
-            pill = make_pill("SAFE" if is_safe else "PROTECTED", "success" if is_safe else "danger")
+            if is_allowed:
+                if is_share:
+                    pill = make_pill("MOUNTED" if existing_mp else "FILE-SHARE", "success" if existing_mp else "accent")
+                else:
+                    pill = make_pill("SAFE", "success")
+            else:
+                pill = make_pill("PROTECTED", "danger")
             row1.append(name)
             row1.append(pill)
             card.append(row1)
@@ -686,14 +716,22 @@ class WblkWindow(Adw.ApplicationWindow):
             sz_lbl = Gtk.Label(label=format_bytes(int(d["size_bytes"])))
             sz_lbl.add_css_class("mono")
             sz_lbl.add_css_class("wblk-body")
-            dot2 = Gtk.Label(label="•")
-            dot2.add_css_class("wblk-secondary")
-            kind_lbl = Gtk.Label(label="Part" if d.get("is_partition") else "Disk")
-            kind_lbl.add_css_class("wblk-secondary")
             row2.append(p_lbl)
             row2.append(dot1)
             row2.append(sz_lbl)
-            row2.append(dot2)
+            if fstype:
+                dot2 = Gtk.Label(label="•")
+                dot2.add_css_class("wblk-secondary")
+                fs_lbl = Gtk.Label(label=fstype)
+                fs_lbl.add_css_class("mono")
+                fs_lbl.add_css_class("wblk-secondary")
+                row2.append(dot2)
+                row2.append(fs_lbl)
+            dot3 = Gtk.Label(label="•")
+            dot3.add_css_class("wblk-secondary")
+            kind_lbl = Gtk.Label(label="Part" if d.get("is_partition") else "Disk")
+            kind_lbl.add_css_class("wblk-secondary")
+            row2.append(dot3)
             row2.append(kind_lbl)
             card.append(row2)
 
@@ -702,13 +740,15 @@ class WblkWindow(Adw.ApplicationWindow):
             card.append(div)
 
             row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            if not is_safe:
-                reason = str(d.get("protected_reason", "mounted"))
+            if not is_allowed:
+                reason = d.get("protected_reason")
+                if not reason:
+                    reason = "no shareable filesystem" if (is_share and (not fstype or fstype.lower() == "swap")) else "protected"
                 ref = Gtk.Label(label=f"Refused: {reason}", xalign=0.0)
                 ref.add_css_class("wblk-secondary")
                 ref.add_css_class("danger")
                 ref.set_ellipsize(Pango.EllipsizeMode.END)
-                ref.set_tooltip_text(reason)
+                ref.set_tooltip_text(str(reason))
                 ref.set_hexpand(True)
                 row3.append(ref)
             else:
@@ -717,11 +757,15 @@ class WblkWindow(Adw.ApplicationWindow):
                 sw.set_sensitive(not is_running)
                 sw.set_valign(Gtk.Align.CENTER)
                 sw.connect("notify::active", self._on_drive_switch_toggled, path)
-                lbl_inc = Gtk.Label(label="Export", xalign=0.0)
+                lbl_text = f"Share ({existing_mp})" if (is_share and existing_mp) else "Export"
+                lbl_inc = Gtk.Label(label=lbl_text, xalign=0.0)
                 lbl_inc.add_css_class("wblk-body")
+                lbl_inc.set_ellipsize(Pango.EllipsizeMode.END)
                 lbl_inc.set_hexpand(True)
 
-                mode_lbl = Gtk.Label(label="RO" if ro_active else "RW")
+                mode_tag = "SHARE" if is_share else "RAW"
+                acc_tag = "RO" if ro_active else "RW"
+                mode_lbl = Gtk.Label(label=f"{mode_tag} • {acc_tag}")
                 mode_lbl.add_css_class("mono")
                 mode_lbl.add_css_class("wblk-subhead")
                 mode_lbl.add_css_class("warning" if ro_active else "accent")
@@ -1416,35 +1460,72 @@ class WblkWindow(Adw.ApplicationWindow):
         port = self.host_port_entry.get_text().strip() or "9876"
         ro = self.host_ro_switch.get_active()
 
-        args = [
-            self.server_bin,
-            "--bind",
-            f"0.0.0.0:{port}",
-            "--identity-key",
-            self.identity_key_path,
-            "--metrics-interval-ms",
-            "1000",
-        ]
-        if ro:
-            args.append("--read-only")
-
         needs_root = False
-        if self.host_mode == "devices":
+        if self.host_mode == "share":
+            if not self.launch_file_share_script:
+                self._show_toast("launch_file_share.sh script not found")
+                return
             devs = [
                 d["path"]
                 for d in self.local_drives
-                if self.selected_drives.get(d["path"], False) and not d.get("protected_reason")
+                if self.selected_drives.get(d["path"], False) and d.get("share_safe", False)
             ]
             if not devs:
-                self._show_toast("Select at least one safe unmounted drive")
+                self._show_toast("Select at least one shareable drive")
                 return
+            args = [
+                self.launch_file_share_script,
+                "--server-bin",
+                self.server_bin,
+                "--bind",
+                f"0.0.0.0:{port}",
+                "--identity-key",
+                self.identity_key_path,
+                "--uid",
+                str(os.getuid()),
+                "--gid",
+                str(os.getgid()),
+                "--metrics-interval-ms",
+                "1000",
+                "--max-mbps",
+                "240",
+            ]
+            if ro:
+                args.append("--read-only")
             for p in devs:
                 args.extend(["--device", p])
             needs_root = os.geteuid() != 0
         else:
-            img_path = self.test_img_entry.get_text().strip()
-            sz = self.test_img_size_entry.get_text().strip() or "1024"
-            args.extend(["--test-image", img_path, "--test-image-size-mb", sz])
+            args = [
+                self.server_bin,
+                "--bind",
+                f"0.0.0.0:{port}",
+                "--identity-key",
+                self.identity_key_path,
+                "--metrics-interval-ms",
+                "1000",
+                "--max-mbps",
+                "240",
+            ]
+            if ro:
+                args.append("--read-only")
+
+            if self.host_mode == "devices":
+                devs = [
+                    d["path"]
+                    for d in self.local_drives
+                    if self.selected_drives.get(d["path"], False) and not d.get("protected_reason")
+                ]
+                if not devs:
+                    self._show_toast("Select at least one safe unmounted drive")
+                    return
+                for p in devs:
+                    args.extend(["--device", p])
+                needs_root = os.geteuid() != 0
+            else:
+                img_path = self.test_img_entry.get_text().strip()
+                sz = self.test_img_size_entry.get_text().strip() or "1024"
+                args.extend(["--test-image", img_path, "--test-image-size-mb", sz])
 
         cmd = ["pkexec", *args] if needs_root else args
         self._append_log("Server", "info", f"Launching {' '.join(cmd)}")
@@ -1465,6 +1546,7 @@ class WblkWindow(Adw.ApplicationWindow):
         self.prefs["initialized"] = "true"
         self.prefs["last_role"] = "host"
         self.prefs["host_port"] = port
+        self.prefs["host_mode"] = self.host_mode
         save_prefs(self.prefs)
         self._set_hosting_ui(True, port)
 
@@ -1523,7 +1605,8 @@ class WblkWindow(Adw.ApplicationWindow):
         if running:
             self.host_banner_card.remove_css_class("wblk-card")
             self.host_banner_card.add_css_class("wblk-card-accent")
-            set_pill(self.host_status_pill, "HOSTING • AES-256-GCM", "success")
+            pill_label = "HOSTING • FILE-SHARE" if self.host_mode == "share" else "HOSTING • AES-256-GCM"
+            set_pill(self.host_status_pill, pill_label, "success")
             set_pill(self.header_pill, f"HOSTING :{port}", "success")
             set_pill(self.sidebar_pill, "HOSTING ACTIVE", "success")
             self.sidebar_endpoint.set_label(f"{self.lan_ip}:{port}")
@@ -1545,7 +1628,15 @@ class WblkWindow(Adw.ApplicationWindow):
             self.host_live_card.set_visible(False)
             set_pill(self.tele_sess_pill, "Server Stopped", "muted")
 
-        for w in (self.host_port_entry, self.mode_btn_devs, self.mode_btn_img, self.host_ro_switch, self.test_img_entry, self.test_img_size_entry):
+        for w in (
+            self.host_port_entry,
+            self.mode_btn_share,
+            self.mode_btn_devs,
+            self.mode_btn_img,
+            self.host_ro_switch,
+            self.test_img_entry,
+            self.test_img_size_entry,
+        ):
             w.set_sensitive(not running)
         self._refresh_local_drive_cards()
 
@@ -1588,6 +1679,7 @@ class WblkWindow(Adw.ApplicationWindow):
         self.server_used_pkexec = False
         self._set_hosting_ui(False)
         self._append_log("Server", "info" if rc == 0 else "warn", f"wblk-server exited (code {rc})")
+        self.action_rescan_drives()
         return False
 
     # ------------------------------------------------------------------ Client Actions
@@ -1955,8 +2047,23 @@ class WblkWindow(Adw.ApplicationWindow):
         ht2.add_css_class("wblk-title")
         s_host.append(ht2)
 
+        wiz_host_mode = {"mode": "devices" if self.host_mode == "devices" else "share"}
+
         h_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         h_box.add_css_class("wblk-elevated")
+        h_mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        h_mode_row.add_css_class("linked")
+        wiz_btn_share = Gtk.ToggleButton(label="File Share (Auto-Mount RW)")
+        wiz_btn_share.add_css_class("wblk-seg-btn")
+        wiz_btn_raw = Gtk.ToggleButton(label="Raw Block")
+        wiz_btn_raw.add_css_class("wblk-seg-btn")
+        wiz_btn_raw.set_group(wiz_btn_share)
+        wiz_btn_share.set_active(wiz_host_mode["mode"] == "share")
+        wiz_btn_raw.set_active(wiz_host_mode["mode"] == "devices")
+        h_mode_row.append(wiz_btn_share)
+        h_mode_row.append(wiz_btn_raw)
+        h_box.append(h_mode_row)
+
         h_r1 = Adw.WrapBox(child_spacing=10, line_spacing=6)
         wiz_port = Gtk.Entry()
         wiz_port.add_css_class("wblk-entry")
@@ -1964,7 +2071,7 @@ class WblkWindow(Adw.ApplicationWindow):
         wiz_port.set_text(self.host_port_entry.get_text())
         wiz_port.set_width_chars(6)
         wiz_ro = Gtk.Switch()
-        wiz_ro.set_active(self.host_ro_switch.get_active())
+        wiz_ro.set_active(wiz_host_mode["mode"] != "share")
         wiz_ro.set_valign(Gtk.Align.CENTER)
         h_r1.append(Gtk.Label(label="UDP Port:"))
         h_r1.append(wiz_port)
@@ -1982,12 +2089,31 @@ class WblkWindow(Adw.ApplicationWindow):
         drv_sc.set_vexpand(True)
         drv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         drv_sc.set_child(drv_list)
-        for d in self.local_drives:
-            if d.get("protected_reason") is None and (d["size_bytes"] >= 1024 ** 3 or self.selected_drives.get(d["path"], False)):
-                chk = Gtk.CheckButton(label=f"{d['label']} ({format_bytes(int(d['size_bytes']))}) — {d['path']}")
-                chk.set_active(self.selected_drives.get(d["path"], False))
-                chk.connect("toggled", lambda b, p=d["path"]: self.selected_drives.__setitem__(p, b.get_active()))
-                drv_list.append(chk)
+
+        def fill_wiz_drives() -> None:
+            clear_container(drv_list)
+            cur_mode = wiz_host_mode["mode"]
+            for d in self.local_drives:
+                if self._drive_allowed_for_mode(d, cur_mode) and (
+                    d["size_bytes"] >= 1024 ** 3 or self.selected_drives.get(d["path"], False)
+                ):
+                    fs = f" [{d['fstype']}]" if d.get("fstype") else ""
+                    chk = Gtk.CheckButton(
+                        label=f"{d['label']}{fs} ({format_bytes(int(d['size_bytes']))}) — {d['path']}"
+                    )
+                    chk.set_active(self.selected_drives.get(d["path"], False))
+                    chk.connect("toggled", lambda b, p=d["path"]: self.selected_drives.__setitem__(p, b.get_active()))
+                    drv_list.append(chk)
+
+        def on_wiz_mode_toggled(mode_val: str, btn: Gtk.ToggleButton) -> None:
+            if btn.get_active():
+                wiz_host_mode["mode"] = mode_val
+                wiz_ro.set_active(mode_val != "share")
+                fill_wiz_drives()
+
+        wiz_btn_share.connect("toggled", lambda b: on_wiz_mode_toggled("share", b))
+        wiz_btn_raw.connect("toggled", lambda b: on_wiz_mode_toggled("devices", b))
+        fill_wiz_drives()
         s_host.append(drv_sc)
 
         fh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -2001,6 +2127,11 @@ class WblkWindow(Adw.ApplicationWindow):
 
         def finish_host(*_a: Any) -> None:
             self.host_port_entry.set_text(wiz_port.get_text().strip() or "9876")
+            if wiz_host_mode["mode"] == "share":
+                self.mode_btn_share.set_active(True)
+            else:
+                self.mode_btn_devs.set_active(True)
+            self._set_host_mode(wiz_host_mode["mode"])
             self.host_ro_switch.set_active(wiz_ro.get_active())
             self._refresh_local_drive_cards()
             self._select_tab("host")
@@ -2152,6 +2283,7 @@ def run_self_check() -> int:
     info = run_helper_json(["info"])
     drives = info.get("drives", [])
     safe_drives = [d for d in drives if d.get("protected_reason") is None]
+    share_drives = [d for d in drives if d.get("share_safe")]
     bufs = info.get("net_buffers", {})
 
     print("=== Wireless Block Bridge GTK4 Self-Check ===")
@@ -2162,11 +2294,14 @@ def run_self_check() -> int:
     print(f"LAN IPv4      : {info.get('lan_ip')}")
     print(f"wblk-server   : {info.get('wblk_server_bin')}")
     print(f"setup_net.sh  : {info.get('setup_net_script')}")
+    print(f"File Share    : {info.get('launch_file_share_script')}")
     print(f"UDP Buffers   : rmem_max={bufs.get('rmem_max')} wmem_max={bufs.get('wmem_max')} tuned={bufs.get('tuned')}")
     print(f"Pin PubKey    : {info.get('pubkey_b64')}")
-    print(f"Local Drives  : {len(drives)} total ({len(safe_drives)} safe unmounted)")
-    for d in safe_drives:
-        print(f"  [SAFE] {d['path']} ({d['label']})")
+    print(f"Local Drives  : {len(drives)} total ({len(safe_drives)} raw-safe, {len(share_drives)} shareable)")
+    for d in share_drives:
+        fs = d.get("fstype") or "-"
+        mp = f" @ {d['mountpoint']}" if d.get("mountpoint") else ""
+        print(f"  [SHARE] {d['path']} ({d['label']}, {fs}{mp})")
     return 0
 
 

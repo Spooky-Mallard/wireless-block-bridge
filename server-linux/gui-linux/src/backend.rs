@@ -1,11 +1,13 @@
 //! Local drive discovery, LAN IP detection, sysctl UDP buffer checking, and server binary lookup.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::Command;
 
 use serde::Serialize;
+use serde_json::Value;
 use wblk_server::crypto::IdentityKey;
 use wblk_server::storage::discover_local_drives;
 
@@ -16,7 +18,10 @@ pub struct LocalDriveItem {
     pub label: String,
     pub size_bytes: u64,
     pub is_partition: bool,
+    pub fstype: Option<String>,
+    pub mountpoint: Option<String>,
     pub protected_reason: Option<String>,
+    pub share_safe: bool,
     pub default_selected: bool,
 }
 
@@ -96,21 +101,41 @@ pub fn find_wblk_server_bin() -> Option<PathBuf> {
     None
 }
 
-pub fn find_setup_net_script() -> Option<PathBuf> {
-    let mut candidates = vec![
-        PathBuf::from("/usr/local/share/wireless-block-bridge/setup_net.sh"),
-        PathBuf::from(
-            "/home/spooky/Projects/wireless-block-bridge/server-linux/scripts/setup_net.sh",
-        ),
-    ];
+fn find_helper_script(script_name: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if let Some(p) = dir.parent().and_then(|d| d.parent()).and_then(|d| d.parent()) {
-                candidates.push(p.join("scripts/setup_net.sh"));
+            if let Some(prefix) = dir.parent() {
+                candidates.push(prefix.join("share/wireless-block-bridge").join(script_name));
+            }
+            if let Some(server_dir) = dir.parent().and_then(|d| d.parent()).and_then(|d| d.parent())
+            {
+                candidates.push(server_dir.join("scripts").join(script_name));
+            }
+            if let Some(server_dir) = dir
+                .parent()
+                .and_then(|d| d.parent())
+                .and_then(|d| d.parent())
+                .and_then(|d| d.parent())
+            {
+                candidates.push(server_dir.join("scripts").join(script_name));
             }
         }
     }
+    candidates.push(PathBuf::from("/usr/local/share/wireless-block-bridge").join(script_name));
+    candidates.push(
+        PathBuf::from("/home/spooky/Projects/wireless-block-bridge/server-linux/scripts")
+            .join(script_name),
+    );
     candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn find_setup_net_script() -> Option<PathBuf> {
+    find_helper_script("setup_net.sh")
+}
+
+pub fn find_launch_file_share_script() -> Option<PathBuf> {
+    find_helper_script("launch_file_share.sh")
 }
 
 pub fn check_net_buffers() -> NetBufferStatus {
@@ -148,8 +173,75 @@ fn is_rotational_device(kname: &str) -> bool {
     false
 }
 
+fn is_system_mount(mp: &str) -> bool {
+    matches!(
+        mp,
+        "/" | "/boot" | "/boot/efi" | "/home" | "/usr" | "/var" | "/etc" | "[SWAP]"
+    ) || mp.starts_with("/snap/")
+        || mp.starts_with("/boot/")
+        || mp.starts_with("/usr/")
+        || mp.starts_with("/var/")
+        || mp.starts_with("/etc/")
+}
+
+fn collect_lsblk_nodes(
+    nodes: &[Value],
+    out: &mut HashMap<String, (Option<String>, Option<String>)>,
+) {
+    for node in nodes {
+        if let Some(kname) = node.get("kname").and_then(|v| v.as_str()) {
+            let fstype = node
+                .get("fstype")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mountpoint = node
+                .get("mountpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    node.get("mountpoints")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .find(|s| !s.is_empty())
+                        })
+                        .map(ToOwned::to_owned)
+                });
+            out.insert(kname.to_string(), (fstype, mountpoint));
+        }
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            collect_lsblk_nodes(children, out);
+        }
+    }
+}
+
+fn load_lsblk_fs_map() -> HashMap<String, (Option<String>, Option<String>)> {
+    let mut map = HashMap::new();
+    let Ok(out) = Command::new("lsblk")
+        .args(["-J", "-o", "KNAME,FSTYPE,MOUNTPOINT"])
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&out.stdout) {
+        if let Some(Value::Array(blockdevices)) = root.get("blockdevices") {
+            collect_lsblk_nodes(blockdevices, &mut map);
+        }
+    }
+    map
+}
+
 pub fn scan_local_drives() -> Vec<LocalDriveItem> {
     let mut discovered = discover_local_drives();
+    let fs_map = load_lsblk_fs_map();
     discovered.sort_by(|a, b| {
         let a_safe = a.protected_reason.is_none();
         let b_safe = b.protected_reason.is_none();
@@ -167,8 +259,16 @@ pub fn scan_local_drives() -> Vec<LocalDriveItem> {
         .into_iter()
         .map(|d| {
             let label = d.label.unwrap_or_else(|| d.kname.clone());
-            let default_selected = d.protected_reason.is_none()
-                && d.is_partition
+            let (fstype, mountpoint) = fs_map.get(&d.kname).cloned().unwrap_or((None, None));
+            let share_safe = d.is_partition
+                && fstype
+                    .as_deref()
+                    .is_some_and(|fs| !fs.is_empty() && !fs.eq_ignore_ascii_case("swap"))
+                && mountpoint
+                    .as_deref()
+                    .map(|mp| !is_system_mount(mp))
+                    .unwrap_or(true);
+            let default_selected = share_safe
                 && d.size_bytes >= 10 * 1024 * 1024 * 1024
                 && !label.eq_ignore_ascii_case("Windows");
             LocalDriveItem {
@@ -177,7 +277,10 @@ pub fn scan_local_drives() -> Vec<LocalDriveItem> {
                 label,
                 size_bytes: d.size_bytes,
                 is_partition: d.is_partition,
+                fstype,
+                mountpoint,
                 protected_reason: d.protected_reason,
+                share_safe,
                 default_selected,
             }
         })
@@ -214,5 +317,21 @@ mod tests {
                 "SSD partitions must sort ahead of rotational HDD partitions"
             );
         }
+
+        // System mounts (/ and [SWAP]) must never be marked share_safe,
+        // and lsblk fstype should be populated on real partitions.
+        for item in &items {
+            if let Some(mp) = item.mountpoint.as_deref() {
+                if mp == "/" || mp == "[SWAP]" || mp == "/boot/efi" {
+                    assert!(
+                        !item.share_safe,
+                        "system mount {} ({}) must not be share_safe",
+                        item.path, mp
+                    );
+                }
+            }
+        }
+        assert!(items.iter().any(|d| d.fstype.is_some()));
+        assert!(find_launch_file_share_script().is_some());
     }
 }

@@ -513,6 +513,7 @@ mod tests {
             allow_mounted: false,
             allow_buffered_fallback: false,
             metrics_interval_ms: 0,
+            max_mbps: 0,
             quiet: true,
         };
 

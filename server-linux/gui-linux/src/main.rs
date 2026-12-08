@@ -12,8 +12,9 @@ use std::process;
 use serde::Serialize;
 
 use backend::{
-    check_net_buffers, detect_lan_ipv4, find_setup_net_script, find_wblk_server_bin,
-    load_or_create_server_pubkey, scan_local_drives, LocalDriveItem, NetBufferStatus,
+    check_net_buffers, detect_lan_ipv4, find_launch_file_share_script, find_setup_net_script,
+    find_wblk_server_bin, load_or_create_server_pubkey, scan_local_drives, LocalDriveItem,
+    NetBufferStatus,
 };
 use known_servers::{parse_pubkey_base64, KnownServerEntry, KnownServers};
 use wblk_client::{probe_remote_server, run_remote_benchmark, TrustMode};
@@ -25,6 +26,7 @@ struct HelperInfo {
     pubkey_b64: String,
     wblk_server_bin: Option<String>,
     setup_net_script: Option<String>,
+    launch_file_share_script: Option<String>,
     net_buffers: NetBufferStatus,
     drives: Vec<LocalDriveItem>,
     known_servers: Vec<KnownServerEntry>,
@@ -58,6 +60,8 @@ fn main() {
             };
             let wblk_server_bin = find_wblk_server_bin().map(|p| p.display().to_string());
             let setup_net_script = find_setup_net_script().map(|p| p.display().to_string());
+            let launch_file_share_script =
+                find_launch_file_share_script().map(|p| p.display().to_string());
             let net_buffers = check_net_buffers();
             let drives = scan_local_drives();
             let known = KnownServers::load(&KnownServers::default_path())
@@ -70,6 +74,7 @@ fn main() {
                 pubkey_b64,
                 wblk_server_bin,
                 setup_net_script,
+                launch_file_share_script,
                 net_buffers,
                 drives,
                 known_servers: known,
