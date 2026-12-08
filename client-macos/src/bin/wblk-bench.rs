@@ -17,7 +17,8 @@ use wblk_client::crypto::parse_pubkey_base64;
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{
     AlignedBlock, BLOCK_SIZE, CHUNKS_PER_BLOCK, DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS,
-    DRIVE_FLAG_FILE_MODE, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    DRIVE_FLAG_FILE_MODE, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, FILE_DATA_CHUNK_SIZE,
+    FILE_OPEN_CREATE, FILE_OPEN_READ, FILE_OPEN_TRUNCATE, FILE_OPEN_WRITE,
 };
 use wblk_client::storage::{BlockStore, ClientStats};
 
@@ -403,8 +404,8 @@ fn main() {
     cfg.replace_key = cli.replace_key;
     cfg.window_blocks = cli.window.clamp(1, 128);
     cfg.force_read_only = cli.read_only;
-    if let Some(ks) = cli.known_servers {
-        cfg.known_servers_path = ks;
+    if let Some(ref ks) = cli.known_servers {
+        cfg.known_servers_path = ks.clone();
     }
 
     let hs_start = Instant::now();
@@ -446,11 +447,8 @@ fn main() {
     }
 
     if info.file_mode {
-        eprintln!(
-            "Drive {} ({}) is exported in FILE-SHARE mode; block-level wblk-bench applies only to raw block drives.",
-            info.drive_id, info.label
-        );
-        process::exit(2);
+        run_file_share_benchmark(&client, &cli, &server_addr, hs_ms);
+        return;
     }
 
     let avail_blocks = info.total_blocks.saturating_sub(cli.start_lba as u64) as usize;
@@ -564,6 +562,249 @@ fn main() {
     }
 
     let final_stats = store.stats();
+    println!("--------------------------------------------------------------------------------------------");
+    println!(
+        " Totals: read={} MiB, written={} MiB, nacks_sent={}, nacks_recv={}, retx={}, rekeys={}, auth_fail={}, replays={}, cache_hits={}, prefetch_blks={}",
+        final_stats.bytes_read / (1024 * 1024),
+        final_stats.bytes_written / (1024 * 1024),
+        final_stats.nacks_sent,
+        final_stats.nacks_received,
+        final_stats.retransmits_sent,
+        final_stats.rekeys,
+        final_stats.auth_failures,
+        final_stats.replays_dropped,
+        final_stats.cache_hits,
+        final_stats.prefetch_blocks
+    );
+}
+
+fn build_file_share_phase_result(
+    name: &'static str,
+    bytes: u64,
+    ops: usize,
+    op_bytes: usize,
+    elapsed: Duration,
+    latencies_ms: Vec<f64>,
+    before: &ClientStats,
+    after: &ClientStats,
+    is_read: bool,
+) -> PhaseResult {
+    let nacks_sent = after.nacks_sent.saturating_sub(before.nacks_sent);
+    let retransmits = after.retransmits_sent.saturating_sub(before.retransmits_sent);
+    let chunks_rx = after.chunks_received.saturating_sub(before.chunks_received);
+    let chunks_tx = after.chunks_sent.saturating_sub(before.chunks_sent);
+    let chunks_per_op = op_bytes.div_ceil(FILE_DATA_CHUNK_SIZE).max(1) as u64;
+    let expected_chunks = (ops as u64).saturating_mul(chunks_per_op);
+
+    let loss_pct = if is_read {
+        let total = chunks_rx.max(expected_chunks);
+        if total == 0 {
+            0.0
+        } else {
+            let lost_est = chunks_rx.saturating_sub(expected_chunks).max(nacks_sent);
+            (lost_est as f64 / total as f64) * 100.0
+        }
+    } else if chunks_tx == 0 {
+        0.0
+    } else {
+        (retransmits as f64 / chunks_tx as f64) * 100.0
+    };
+
+    PhaseResult {
+        name,
+        bytes,
+        ops,
+        elapsed,
+        latencies_ms,
+        nacks_sent,
+        retransmits,
+        loss_pct,
+    }
+}
+
+fn fill_pattern_bytes(buf: &mut [u8], seed_offset: u64) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        let pos = seed_offset + i as u64;
+        *b = ((pos.wrapping_mul(17) ^ (pos >> 7) ^ 0x5A) & 0xFF) as u8;
+    }
+}
+
+fn run_file_share_benchmark(
+    client: &WblkClient,
+    cli: &Cli,
+    server_addr: &SocketAddr,
+    hs_ms: f64,
+) {
+    let info = client.info();
+    let seq_bytes = cli.size_mb.max(1) * 1024 * 1024;
+    let can_write = !info.read_only && !cli.read_only;
+
+    if !can_write {
+        eprintln!(
+            "Drive {} ({}) is read-only; RW FILE-SHARE access is required for write-then-read benchmarking.",
+            info.drive_id, info.label
+        );
+        process::exit(2);
+    }
+
+    println!("============================================================================================");
+    println!(" Wireless Block Bridge Benchmark (wblk-bench / FILE-SHARE)");
+    println!("============================================================================================");
+    println!(" Server       : {server_addr} (handshake {hs_ms:.2} ms)");
+    println!(" Pinned Key   : {} | Session FP: {}", info.server_pubkey_base64, info.session_fingerprint);
+    println!(
+        " UDP Buffers  : rx={} KiB, tx={} KiB (maxsockbuf={} KiB)",
+        info.socket_bufs.rcvbuf_bytes / 1024,
+        info.socket_bufs.sndbuf_bytes / 1024,
+        info.socket_bufs.maxsockbuf_bytes / 1024
+    );
+    println!(
+        " Target Drive : id={} ({}) | {:.2} GiB | RW | Mode=FILE-SHARE | Size={} MiB",
+        info.drive_id,
+        info.label,
+        (info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
+        cli.size_mb.max(1),
+    );
+    println!("--------------------------------------------------------------------------------------------");
+
+    let tmp_name = format!(".wblk_bench_tmp_{}.bin", std::process::id());
+    let (handle, _) = match client.file_open(
+        &tmp_name,
+        FILE_OPEN_READ | FILE_OPEN_WRITE | FILE_OPEN_CREATE | FILE_OPEN_TRUNCATE,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Failed to create temp benchmark file '{tmp_name}': {e}");
+            process::exit(1);
+        }
+    };
+
+    let cleanup = |h: u32| {
+        let _ = client.file_close(h);
+        let _ = client.file_delete(&tmp_name, false);
+    };
+
+    // Phase 1: Seq 1 MB Write
+    let chunk_size = 1024 * 1024;
+    let ops = (seq_bytes / chunk_size).max(1);
+    let mut wbuf = vec![0u8; chunk_size];
+    let mut lats_w = Vec::with_capacity(ops);
+    let before_w = client.stats();
+    let t_w = Instant::now();
+    for i in 0..ops {
+        let off = (i * chunk_size) as u64;
+        fill_pattern_bytes(&mut wbuf, off);
+        let op_t = Instant::now();
+        if let Err(e) = client.file_write_handle(handle, off, &wbuf) {
+            eprintln!("Benchmark Seq 1 MB Write failed at offset={off}: {e}");
+            cleanup(handle);
+            process::exit(1);
+        }
+        lats_w.push(op_t.elapsed().as_secs_f64() * 1000.0);
+    }
+    if let Err(e) = client.file_fsync(handle) {
+        eprintln!("Benchmark fsync failed: {e}");
+        cleanup(handle);
+        process::exit(1);
+    }
+    let elapsed_w = t_w.elapsed();
+    let after_w = client.stats();
+    build_file_share_phase_result(
+        "Seq 1 MB Write",
+        (ops * chunk_size) as u64,
+        ops,
+        chunk_size,
+        elapsed_w,
+        lats_w,
+        &before_w,
+        &after_w,
+        false,
+    )
+    .print_row();
+
+    // Phase 2: Seq 1 MB Read
+    let mut rbuf = vec![0u8; chunk_size];
+    let mut expected = vec![0u8; chunk_size];
+    let mut lats_r = Vec::with_capacity(ops);
+    let before_r = client.stats();
+    let t_r = Instant::now();
+    for i in 0..ops {
+        let off = (i * chunk_size) as u64;
+        let op_t = Instant::now();
+        match client.file_read_handle(handle, off, &mut rbuf) {
+            Ok(n) if n == chunk_size => {}
+            Ok(n) => {
+                eprintln!("Benchmark Seq 1 MB Read short read {n} != {chunk_size} at {off}");
+                cleanup(handle);
+                process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("Benchmark Seq 1 MB Read failed at offset={off}: {e}");
+                cleanup(handle);
+                process::exit(1);
+            }
+        }
+        lats_r.push(op_t.elapsed().as_secs_f64() * 1000.0);
+        if cli.verify {
+            fill_pattern_bytes(&mut expected, off);
+            if rbuf != expected {
+                eprintln!("Benchmark verification mismatch at offset={off}");
+                cleanup(handle);
+                process::exit(1);
+            }
+        }
+    }
+    let elapsed_r = t_r.elapsed();
+    let after_r = client.stats();
+    build_file_share_phase_result(
+        "Seq 1 MB Read",
+        (ops * chunk_size) as u64,
+        ops,
+        chunk_size,
+        elapsed_r,
+        lats_r,
+        &before_r,
+        &after_r,
+        true,
+    )
+    .print_row();
+
+    // Phase 3: Rand 4 KB Read
+    let rand_ops = cli.rand_4k_ops.min(250).max(1);
+    let span_4k = ((ops * chunk_size) / BLOCK_SIZE).max(1);
+    let mut rand_buf = [0u8; BLOCK_SIZE];
+    let mut lats_4k = Vec::with_capacity(rand_ops);
+    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+    let before_4k = client.stats();
+    let t_4k = Instant::now();
+    for _ in 0..rand_ops {
+        let off = ((rng.next() as usize % span_4k) * BLOCK_SIZE) as u64;
+        let op_t = Instant::now();
+        if let Err(e) = client.file_read_handle(handle, off, &mut rand_buf) {
+            eprintln!("Benchmark Rand 4 KB Read failed at offset={off}: {e}");
+            cleanup(handle);
+            process::exit(1);
+        }
+        lats_4k.push(op_t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let elapsed_4k = t_4k.elapsed();
+    let after_4k = client.stats();
+    build_file_share_phase_result(
+        "Rand 4 KB Read",
+        (rand_ops * BLOCK_SIZE) as u64,
+        rand_ops,
+        BLOCK_SIZE,
+        elapsed_4k,
+        lats_4k,
+        &before_4k,
+        &after_4k,
+        true,
+    )
+    .print_row();
+
+    cleanup(handle);
+
+    let final_stats = client.stats();
     println!("--------------------------------------------------------------------------------------------");
     println!(
         " Totals: read={} MiB, written={} MiB, nacks_sent={}, nacks_recv={}, retx={}, rekeys={}, auth_fail={}, replays={}, cache_hits={}, prefetch_blks={}",

@@ -232,10 +232,16 @@ impl NfsContext {
     }
 
     fn write_fattr3_ntfs(&self, enc: &mut XdrEnc, entry: &FsEntry) {
+        let is_share = matches!(self.mode, NfsModeCtx::FileShare { .. });
         let (ftype, mode, nlink, size) = if entry.is_dir {
             (NF3DIR, if entry.writable { 0o755 } else { 0o555 }, 2, 4096u64)
         } else {
-            (NF3REG, if entry.writable { 0o644 } else { 0o444 }, 1, entry.size)
+            let fmode = if is_share {
+                if entry.writable { 0o755 } else { 0o555 }
+            } else {
+                0o444
+            };
+            (NF3REG, fmode, 1, entry.size)
         };
         let mtime = if entry.modified_secs > 0 {
             entry.modified_secs
@@ -1481,12 +1487,12 @@ fn handle_nfs3_share(
                         | ACCESS3_DELETE
                         | ACCESS3_EXECUTE
                 } else {
-                    ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE
+                    ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE | ACCESS3_EXECUTE
                 }
             } else if entry.is_dir {
                 ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE
             } else {
-                ACCESS3_READ
+                ACCESS3_READ | ACCESS3_EXECUTE
             };
             out.u32(NFS3_OK);
             ctx.write_post_op_attr_ntfs(out, Some(&entry));

@@ -4,10 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 VOL_ANDROID="/Volumes/New Volume/Android"
+if [ ! -d "$VOL_ANDROID/sdk" ] && [ -d "/Users/spooky/mnt/wblk/New Volume/Android/sdk" ]; then
+  VOL_ANDROID="/Users/spooky/mnt/wblk/New Volume/Android"
+fi
 SYMLINK_VOL="/tmp/wblk_android_vol"
 
 if [ ! -d "$VOL_ANDROID/sdk" ]; then
-  echo "Error: '$VOL_ANDROID/sdk' not found. Mount 'New Volume' first." >&2
+  echo "Error: Android SDK not found in '/Volumes/New Volume/Android/sdk' or '/Users/spooky/mnt/wblk/New Volume/Android/sdk'." >&2
   exit 1
 fi
 
@@ -21,7 +24,8 @@ trap 'rm -rf "$CARGO_TARGET_DIR" "$GRADLE_TMP"' EXIT
 
 export ANDROID_HOME="$SYMLINK_VOL/sdk"
 export GRADLE_USER_HOME="$GRADLE_TMP"
-export JAVA_HOME="/Volumes/New Volume/Android Studio Preview.app/Contents/jbr/Contents/Home"
+APP_ROOT="$(cd "$VOL_ANDROID/.." && pwd)"
+export JAVA_HOME="$APP_ROOT/Android Studio Preview.app/Contents/jbr/Contents/Home"
 
 NDK_LLVM="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64"
 NDK_BIN="$NDK_LLVM/bin"

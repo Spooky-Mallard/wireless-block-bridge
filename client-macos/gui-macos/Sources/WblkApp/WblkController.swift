@@ -533,9 +533,24 @@ final class WblkController: ObservableObject {
             att.imagePath.hasPrefix(expectedMp + "/")
         {
             let res = await Task.detached {
-                var r = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", att.device])
+                var r = Self.runSimpleCommand(
+                    executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                    arguments: ["detach", att.device],
+                    timeoutSeconds: 6
+                )
                 if r.exitCode != 0 {
-                    r = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", "-force", att.device])
+                    r = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                        arguments: ["detach", "-force", att.device],
+                        timeoutSeconds: 6
+                    )
+                }
+                if r.exitCode != 0, let vol = att.volumePath, !vol.isEmpty {
+                    _ = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/sbin/umount"),
+                        arguments: ["-f", vol],
+                        timeoutSeconds: 5
+                    )
                 }
                 return r
             }.value
@@ -549,14 +564,35 @@ final class WblkController: ObservableObject {
         // 2. Stop managed process or unmount external NFS mount
         if let proc = mountProcesses[drive.id], proc.isRunning {
             proc.interrupt()
-            for _ in 0..<25 {
+            for _ in 0..<10 {
                 if !proc.isRunning { break }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
             if proc.isRunning { proc.terminate() }
-        } else if snapshot.nfsMountpoints.contains(expectedMp) {
+        }
+        let stillMounted = await Task.detached { Self.isNfsMounted(expectedMp) }.value
+        if stillMounted || snapshot.nfsMountpoints.contains(expectedMp) {
             _ = await Task.detached {
-                Self.runSimpleCommand(executable: URL(fileURLWithPath: "/sbin/umount"), arguments: [expectedMp])
+                var r = Self.runSimpleCommand(
+                    executable: URL(fileURLWithPath: "/sbin/umount"),
+                    arguments: [expectedMp],
+                    timeoutSeconds: 4
+                )
+                if r.exitCode != 0 {
+                    r = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/sbin/umount"),
+                        arguments: ["-f", expectedMp],
+                        timeoutSeconds: 5
+                    )
+                }
+                if r.exitCode != 0 {
+                    _ = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/usr/sbin/diskutil"),
+                        arguments: ["unmount", "force", expectedMp],
+                        timeoutSeconds: 5
+                    )
+                }
+                return r
             }.value
         }
 
@@ -593,12 +629,24 @@ final class WblkController: ObservableObject {
             if let drive = drives.first(where: { $0.id == driveId }) {
                 let mp = (mountBaseDir as NSString).appendingPathComponent(drive.sanitizedBaseName)
                 for att in snapshot.attachedImages where att.imagePath.hasPrefix(mp + "/") {
-                    _ = Self.runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["detach", "-force", att.device])
+                    _ = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                        arguments: ["detach", "-force", att.device],
+                        timeoutSeconds: 4
+                    )
+                }
+                if snapshot.nfsMountpoints.contains(mp) {
+                    _ = Self.runSimpleCommand(
+                        executable: URL(fileURLWithPath: "/sbin/umount"),
+                        arguments: ["-f", mp],
+                        timeoutSeconds: 4
+                    )
                 }
             }
             if proc.isRunning {
                 proc.interrupt()
-                proc.waitUntilExit()
+                Thread.sleep(forTimeInterval: 0.4)
+                if proc.isRunning { proc.terminate() }
             }
         }
         mountProcesses.removeAll()
@@ -1013,7 +1061,11 @@ final class WblkController: ObservableObject {
     }
 
     nonisolated private static func inspectSystemMounts() -> SystemMountSnapshot {
-        let mountOut = runSimpleCommand(executable: URL(fileURLWithPath: "/sbin/mount"), arguments: [])
+        let mountOut = runSimpleCommand(
+            executable: URL(fileURLWithPath: "/sbin/mount"),
+            arguments: [],
+            timeoutSeconds: 4
+        )
         var nfsMountpoints: [String] = []
         var nfsReadOnlyByPath: [String: Bool] = [:]
         for line in mountOut.stdout.components(separatedBy: .newlines) {
@@ -1031,7 +1083,11 @@ final class WblkController: ObservableObject {
         }
 
         var attachedImages: [AttachedImage] = []
-        let hdiOut = runSimpleCommand(executable: URL(fileURLWithPath: "/usr/bin/hdiutil"), arguments: ["info", "-plist"])
+        let hdiOut = runSimpleCommand(
+            executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+            arguments: ["info", "-plist"],
+            timeoutSeconds: 6
+        )
         if hdiOut.exitCode == 0,
            let plistData = hdiOut.stdout.data(using: .utf8),
            let root = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],

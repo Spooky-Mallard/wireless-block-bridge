@@ -17,7 +17,8 @@ use wblk_core::ntfs_fs::{FsEntry, MountedDriveFs};
 use wblk_core::prefetch::PrefetchBlockStore;
 use wblk_core::protocol::{
     AlignedBlock, FileStatus, BLOCK_SIZE, DEFAULT_WINDOW_BLOCKS, DRIVE_FLAG_FILE_MODE,
-    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, FILE_OPEN_CREATE, FILE_OPEN_READ,
+    FILE_OPEN_TRUNCATE, FILE_OPEN_WRITE,
 };
 use wblk_core::storage::{BlockStore, ClientError, ClientStats};
 
@@ -504,10 +505,131 @@ pub extern "system" fn Java_com_spookymallard_wblk_nativecore_WblkNative_nativeR
         let cfg = build_client_config(&addr, did, &pk, use_tofu, &ks, win)?;
         let hs_t0 = Instant::now();
         let client = Arc::new(WblkClient::connect(cfg).map_err(|e| e.to_string())?);
-        if client.info().file_mode {
-            return Err("Drive is exported in FILE-SHARE mode; benchmark applies to raw block mode only".to_string());
-        }
         let handshake_ms = hs_t0.elapsed().as_secs_f64() * 1000.0;
+
+        if client.info().file_mode {
+            if client.info().read_only {
+                return Err("Drive is mounted read-only; RW FILE-SHARE access is required for benchmarking".to_string());
+            }
+            let tmp_name = format!(".wblk_bench_android_{}.bin", std::process::id());
+            let (handle, _) = client
+                .file_open(
+                    &tmp_name,
+                    FILE_OPEN_READ | FILE_OPEN_WRITE | FILE_OPEN_CREATE | FILE_OPEN_TRUNCATE,
+                )
+                .map_err(|e| format!("failed to open temp benchmark file: {e}"))?;
+
+            let run_res = (|| -> Result<Vec<BenchPhase>, String> {
+                let mut phases = Vec::new();
+                let chunk_size = 1024 * 1024;
+                let ops = mb.max(4);
+                let mut wbuf = vec![0x5Au8; chunk_size];
+                for (i, b) in wbuf.iter_mut().enumerate() {
+                    *b = ((i * 13 + 7) & 0xFF) as u8;
+                }
+
+                // Phase 1: Seq 1 MB Write
+                let before_w = client.stats();
+                let mut lats_w = Vec::with_capacity(ops);
+                let tw = Instant::now();
+                for i in 0..ops {
+                    let off = (i * chunk_size) as u64;
+                    let op_t = Instant::now();
+                    client
+                        .file_write_handle(handle, off, &wbuf)
+                        .map_err(|e| e.to_string())?;
+                    lats_w.push(op_t.elapsed().as_secs_f64() * 1000.0);
+                }
+                client.file_fsync(handle).map_err(|e| e.to_string())?;
+                let dtw = tw.elapsed().as_secs_f64().max(1e-9);
+                let after_w = client.stats();
+                lats_w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let avg_w = lats_w.iter().sum::<f64>() / lats_w.len().max(1) as f64;
+                let p95_w = lats_w[((lats_w.len().saturating_sub(1)) as f64 * 0.95) as usize];
+                phases.push(BenchPhase {
+                    name: "Seq 1 MB Write".to_string(),
+                    mb_per_sec: (ops * chunk_size) as f64 / (1024.0 * 1024.0) / dtw,
+                    ops_per_sec: ops as f64 / dtw,
+                    avg_ms: avg_w,
+                    p95_ms: p95_w,
+                    nacks: after_w.retransmits_sent.saturating_sub(before_w.retransmits_sent),
+                });
+
+                // Phase 2: Seq 1 MB Read
+                let before_r = client.stats();
+                let mut rbuf = vec![0u8; chunk_size];
+                let mut lats_r = Vec::with_capacity(ops);
+                let tr = Instant::now();
+                for i in 0..ops {
+                    let off = (i * chunk_size) as u64;
+                    let op_t = Instant::now();
+                    let n = client
+                        .file_read_handle(handle, off, &mut rbuf)
+                        .map_err(|e| e.to_string())?;
+                    if n != chunk_size {
+                        return Err(format!("short read during benchmark: {n} != {chunk_size}"));
+                    }
+                    lats_r.push(op_t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let dtr = tr.elapsed().as_secs_f64().max(1e-9);
+                let after_r = client.stats();
+                lats_r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let avg_r = lats_r.iter().sum::<f64>() / lats_r.len().max(1) as f64;
+                let p95_r = lats_r[((lats_r.len().saturating_sub(1)) as f64 * 0.95) as usize];
+                phases.push(BenchPhase {
+                    name: "Seq 1 MB Read".to_string(),
+                    mb_per_sec: (ops * chunk_size) as f64 / (1024.0 * 1024.0) / dtr,
+                    ops_per_sec: ops as f64 / dtr,
+                    avg_ms: avg_r,
+                    p95_ms: p95_r,
+                    nacks: after_r.nacks_sent.saturating_sub(before_r.nacks_sent),
+                });
+
+                // Phase 3: Rand 4 KB Read (150 ops)
+                let before_4k = client.stats();
+                let mut r4k = [0u8; BLOCK_SIZE];
+                let mut lats_4k = Vec::with_capacity(150);
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+                let span_4k = ((ops * chunk_size) / BLOCK_SIZE).max(1);
+                let t4k = Instant::now();
+                for _ in 0..150 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let off = ((rng as usize % span_4k) * BLOCK_SIZE) as u64;
+                    let op_t = Instant::now();
+                    let _ = client
+                        .file_read_handle(handle, off, &mut r4k)
+                        .map_err(|e| e.to_string())?;
+                    lats_4k.push(op_t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let dt4k = t4k.elapsed().as_secs_f64().max(1e-9);
+                let after_4k = client.stats();
+                lats_4k.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let avg_4k = lats_4k.iter().sum::<f64>() / lats_4k.len().max(1) as f64;
+                let p95_4k = lats_4k[((lats_4k.len().saturating_sub(1)) as f64 * 0.95) as usize];
+                phases.push(BenchPhase {
+                    name: "Rand 4 KB Read".to_string(),
+                    mb_per_sec: (150 * BLOCK_SIZE) as f64 / (1024.0 * 1024.0) / dt4k,
+                    ops_per_sec: 150.0 / dt4k,
+                    avg_ms: avg_4k,
+                    p95_ms: p95_4k,
+                    nacks: after_4k.nacks_sent.saturating_sub(before_4k.nacks_sent),
+                });
+
+                Ok(phases)
+            })();
+
+            let _ = client.file_close(handle);
+            let _ = client.file_delete(&tmp_name, false);
+            let phases = run_res?;
+            return Ok(BenchResponse {
+                ok: true,
+                error: None,
+                handshake_ms,
+                phases,
+            });
+        }
 
         let store: Arc<dyn BlockStore> = if use_prefetch {
             Arc::new(PrefetchBlockStore::new(client))
