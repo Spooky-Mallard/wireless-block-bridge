@@ -22,11 +22,11 @@ use crate::known_servers::{
 };
 use crate::theme::{
     accent_card_frame, apply_theme, body_text, caption_text, card_frame, copy_to_clipboard,
-    danger_button, elevated_frame, format_bytes, mono_text, primary_button, secondary_text,
-    status_pill, subhead_text, subtle_button, throughput_bar, title_text, ACCENT_COBALT,
-    ACCENT_PRIMARY, BG_CANVAS, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE, BG_SURFACE_HOVER,
-    BORDER_ACCENT, BORDER_SUBTLE, GRID_GAP, SIDEBAR_WIDTH, STATUS_DANGER, STATUS_SUCCESS,
-    STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    danger_button, elevated_frame, format_bytes, metric_tile, mono_text, primary_button,
+    secondary_text, status_pill, subhead_text, subtle_button, throughput_bar, title_text,
+    ACCENT_COBALT, ACCENT_PRIMARY, BG_CANVAS, BG_ELEVATED, BG_SIDEBAR, BG_SURFACE,
+    BG_SURFACE_HOVER, BORDER_ACCENT, BORDER_SUBTLE, CONTROL_HEIGHT, GRID_GAP, SIDEBAR_WIDTH,
+    STATUS_DANGER, STATUS_SUCCESS, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::wblk_client::{
     probe_remote_server, run_remote_benchmark, BenchmarkReport, RemoteProbeResult, TrustMode,
@@ -88,6 +88,7 @@ pub struct WblkGuiApp {
     host_port: String,
     host_mode: HostMode,
     host_read_only: bool,
+    show_small_drives: bool,
     test_image_path: String,
     test_image_size_mb: String,
     local_drives: Vec<LocalDriveItem>,
@@ -169,7 +170,10 @@ impl WblkGuiApp {
         logs.push_back(make_log(
             "System",
             LogLevel::Info,
-            format!("Detected LAN IPv4: {lan_ip} | Local drives found: {}", local_drives.len()),
+            format!(
+                "Detected LAN IPv4: {lan_ip} | Local drives found: {}",
+                local_drives.len()
+            ),
         ));
         if let Some(ref bin) = server_bin_path {
             logs.push_back(make_log(
@@ -220,6 +224,7 @@ impl WblkGuiApp {
             lan_ip,
             host_mode: HostMode::LocalDrives,
             host_read_only: true,
+            show_small_drives: false,
             test_image_path: default_img,
             test_image_size_mb: "1024".to_string(),
             local_drives,
@@ -606,7 +611,6 @@ impl eframe::App for WblkGuiApp {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
 
-        // Ctrl+Shift+N opens Setup Connection Wizard
         if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(
                 Modifiers::CTRL | Modifiers::SHIFT,
@@ -617,7 +621,6 @@ impl eframe::App for WblkGuiApp {
             self.wizard_step = 1;
         }
 
-        // Left Navigation Rail (220 px)
         egui::SidePanel::left("wblk_sidebar")
             .exact_width(SIDEBAR_WIDTH)
             .resizable(false)
@@ -625,29 +628,32 @@ impl eframe::App for WblkGuiApp {
                 egui::Frame::new()
                     .fill(BG_SIDEBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::same(14)),
+                    .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
                 self.render_sidebar(ui);
             });
 
-        // Main Canvas
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BG_CANVAS)
-                    .inner_margin(egui::Margin::same(20)),
+                    .inner_margin(egui::Margin::same(22)),
             )
             .show(ctx, |ui| {
-                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    match self.active_tab {
-                        SidebarTab::Drives => self.render_drives_tab(ui, ctx),
-                        SidebarTab::HostServer => self.render_host_tab(ui, ctx),
-                        SidebarTab::Benchmark => self.render_benchmark_tab(ui),
-                        SidebarTab::Security => self.render_security_tab(ui, ctx),
-                        SidebarTab::Logs => self.render_logs_tab(ui, ctx),
-                    }
-                });
+                if self.active_tab == SidebarTab::Logs {
+                    self.render_logs_tab(ui, ctx);
+                } else {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.active_tab {
+                            SidebarTab::Drives => self.render_drives_tab(ui, ctx),
+                            SidebarTab::HostServer => self.render_host_tab(ui, ctx),
+                            SidebarTab::Benchmark => self.render_benchmark_tab(ui),
+                            SidebarTab::Security => self.render_security_tab(ui, ctx),
+                            SidebarTab::Logs => unreachable!(),
+                        });
+                }
             });
 
         if self.wizard_open {
@@ -657,10 +663,10 @@ impl eframe::App for WblkGuiApp {
         if let Some((msg, t0)) = self.toast.clone() {
             if t0.elapsed() < Duration::from_secs(3) {
                 egui::Area::new(egui::Id::new("wblk_toast"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -22.0))
                     .show(ctx, |ui| {
                         accent_card_frame().show(ui, |ui| {
-                            ui.label(RichText::new(msg).size(12.5).color(ACCENT_PRIMARY));
+                            ui.label(RichText::new(msg).size(13.5).strong().color(ACCENT_PRIMARY));
                         });
                     });
             } else {
@@ -672,74 +678,88 @@ impl eframe::App for WblkGuiApp {
 
 impl WblkGuiApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let full_w = ui.available_width();
+
         ui.vertical(|ui| {
+            ui.set_width(full_w);
+
+            // Brand header
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(rect, CornerRadius::same(7), BG_ELEVATED);
+                p.rect_filled(rect, CornerRadius::same(8), BG_ELEVATED);
                 p.rect_stroke(
                     rect,
-                    CornerRadius::same(7),
+                    CornerRadius::same(8),
                     Stroke::new(1.0_f32, BORDER_ACCENT),
                     egui::StrokeKind::Inside,
                 );
-                p.circle_filled(rect.center() + Vec2::new(0.0, 4.0), 3.0, ACCENT_PRIMARY);
+                p.circle_filled(rect.center() + Vec2::new(0.0, 4.0), 3.5, ACCENT_PRIMARY);
                 p.line_segment(
                     [
-                        rect.center() + Vec2::new(-7.0, 9.0),
-                        rect.center() + Vec2::new(7.0, 9.0),
+                        rect.center() + Vec2::new(-8.0, 10.0),
+                        rect.center() + Vec2::new(8.0, 10.0),
                     ],
-                    Stroke::new(2.0_f32, TEXT_PRIMARY),
+                    Stroke::new(2.2_f32, TEXT_PRIMARY),
                 );
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Wireless Block").size(14.0).strong().color(TEXT_PRIMARY));
-                    ui.label(mono_text("WBLK v1 • Linux", 10.5, ACCENT_PRIMARY));
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Wireless Block")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(mono_text("WBLK v1 • Linux", 11.5, ACCENT_PRIMARY));
                 });
             });
 
-            ui.add_space(16.0);
-            ui.label(caption_text("NAVIGATION"));
+            ui.add_space(20.0);
+            ui.label(caption_text("CONSOLE"));
             ui.add_space(6.0);
 
             let tabs = [
-                (SidebarTab::Drives, "Drives", "Remote client view"),
-                (SidebarTab::HostServer, "Host Server", "Local drives & daemon"),
-                (
-                    SidebarTab::Benchmark,
-                    "Benchmark / Telemetry",
-                    "Throughput & RTT",
-                ),
-                (SidebarTab::Security, "Security & Trust", "Ed25519 & known_servers"),
-                (SidebarTab::Logs, "Activity & Logs", "Live daemon stream"),
+                (SidebarTab::Drives, "Drives"),
+                (SidebarTab::HostServer, "Host Server"),
+                (SidebarTab::Benchmark, "Benchmark / Telemetry"),
+                (SidebarTab::Security, "Security & Trust"),
+                (SidebarTab::Logs, "Activity & Logs"),
             ];
 
-            for (tab, label, _hint) in tabs {
+            for (tab, label) in tabs {
                 let active = self.active_tab == tab;
-                let fill = if active { BG_SURFACE_HOVER } else { Color32::TRANSPARENT };
+                let fill = if active {
+                    BG_SURFACE_HOVER
+                } else {
+                    Color32::TRANSPARENT
+                };
                 let stroke = if active {
                     Stroke::new(1.0_f32, BORDER_ACCENT)
                 } else {
                     Stroke::NONE
                 };
+
                 let resp = egui::Frame::new()
                     .fill(fill)
                     .stroke(stroke)
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin::symmetric(10, 9))
                     .show(ui, |ui| {
+                        ui.set_width((full_w - 20.0).max(120.0));
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             let bar_col = if active {
                                 ACCENT_PRIMARY
                             } else {
                                 Color32::TRANSPARENT
                             };
                             let (bar_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(3.0, 16.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(3.5, 18.0), egui::Sense::hover());
                             ui.painter().rect_filled(bar_rect, CornerRadius::same(2), bar_col);
                             ui.label(
                                 RichText::new(label)
-                                    .size(13.0)
+                                    .size(14.5)
                                     .strong()
                                     .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
                             );
@@ -750,41 +770,46 @@ impl WblkGuiApp {
                 if resp.clicked() {
                     self.active_tab = tab;
                 }
+                ui.add_space(2.0);
             }
 
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                ui.set_width(full_w);
                 ui.add_space(4.0);
                 let setup_btn = egui::Button::new(
-                    RichText::new("Setup Connection...").size(12.5).strong().color(TEXT_PRIMARY),
+                    RichText::new("Setup Connection...")
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
                 )
                 .fill(BG_ELEVATED)
                 .stroke(Stroke::new(1.0_f32, BORDER_ACCENT))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(ui.available_width(), 34.0));
-                if ui.add(setup_btn).on_hover_text("Ctrl+Shift+N").clicked() {
+                .min_size(Vec2::new(full_w, 38.0));
+                if ui.add(setup_btn).on_hover_text("Shortcut: Ctrl+Shift+N").clicked() {
                     self.wizard_open = true;
                     self.wizard_step = 1;
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 elevated_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_width((full_w - 24.0).max(120.0));
                     if self.server_ctrl.is_running() {
                         status_pill(ui, "HOSTING ACTIVE", STATUS_SUCCESS);
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(mono_text(
-                            &format!("{}:{}", self.lan_ip, self.host_port),
-                            11.5,
+                            &format!("{}:{}", self.lan_ip, self.host_port.trim()),
+                            12.5,
                             TEXT_PRIMARY,
                         ));
                     } else if let Some(ref probe) = self.remote_probe_result {
                         status_pill(ui, "CLIENT LINKED", ACCENT_PRIMARY);
-                        ui.add_space(4.0);
-                        ui.label(mono_text(&probe.endpoint, 11.5, TEXT_PRIMARY));
+                        ui.add_space(6.0);
+                        ui.label(mono_text(&probe.endpoint, 12.5, TEXT_PRIMARY));
                     } else {
                         status_pill(ui, "STANDBY", TEXT_MUTED);
-                        ui.add_space(4.0);
-                        ui.label(mono_text(&format!("LAN {}", self.lan_ip), 11.0, TEXT_SECONDARY));
+                        ui.add_space(6.0);
+                        ui.label(mono_text(&format!("LAN {}", self.lan_ip), 12.5, TEXT_SECONDARY));
                     }
                 });
             });
@@ -792,49 +817,47 @@ impl WblkGuiApp {
     }
 
     fn render_host_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(title_text("Host Server & Local Drives"));
-                ui.label(secondary_text(
-                    "Expose this HP Pavilion's unmounted local SSD/HDD partitions or a sparse image over encrypted UDP.",
-                ));
-            });
-        });
-        ui.add_space(12.0);
+        ui.label(title_text("Host Server & Local Drives"));
+        ui.add_space(2.0);
+        ui.label(secondary_text(
+            "Expose this HP Pavilion's unmounted local SSD/HDD partitions or a sparse image over encrypted UDP.",
+        ));
+        ui.add_space(14.0);
 
-        // Top Control Bar Card
-        card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(secondary_text("Bind Port:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.host_port)
-                        .desired_width(68.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-                ui.label(mono_text(
-                    &format!("LAN {}:{}", self.lan_ip, self.host_port.trim()),
-                    12.5,
-                    ACCENT_PRIMARY,
-                ));
-
-                ui.separator();
-                status_pill(ui, "AES-256-GCM • Ed25519", ACCENT_PRIMARY);
-
-                if self.net_buffers.tuned {
-                    status_pill(ui, "16 MB UDP Buffers OK", STATUS_SUCCESS);
-                } else {
-                    status_pill(
-                        ui,
-                        &format!("{} MB Buffers", self.net_buffers.rmem_max / (1024 * 1024)),
-                        STATUS_WARNING,
-                    );
-                    if ui.add(subtle_button("Tune 16 MB Buffers")).clicked() {
-                        self.trigger_apply_net_buffers();
-                    }
-                }
-                if ui.add(subtle_button("Check Net")).clicked() {
-                    self.trigger_net_check();
-                }
+        // Card 1: Clean Endpoint Banner & Primary Actions
+        let endpoint = format!("{}:{}", self.lan_ip, self.host_port.trim());
+        let banner_frame = if self.server_ctrl.is_running() {
+            accent_card_frame()
+        } else {
+            card_frame()
+        };
+        banner_frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(caption_text("LINUX HOST ENDPOINT"));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(
+                            mono_text(
+                                &endpoint,
+                                19.0,
+                                if self.server_ctrl.is_running() {
+                                    ACCENT_PRIMARY
+                                } else {
+                                    TEXT_PRIMARY
+                                },
+                            )
+                            .strong(),
+                        );
+                        if self.server_ctrl.is_running() {
+                            status_pill(ui, "HOSTING • AES-256-GCM", STATUS_SUCCESS);
+                        } else {
+                            status_pill(ui, "STOPPED • AES-256-GCM", TEXT_MUTED);
+                        }
+                    });
+                });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.server_ctrl.is_running() {
@@ -844,6 +867,16 @@ impl WblkGuiApp {
                     } else if ui.add(primary_button("Start Server")).clicked() {
                         self.start_host_server();
                     }
+
+                    if ui.add(subtle_button("Copy Client Cmd")).clicked() {
+                        let cmd = format!(
+                            "wblk-mount --server {endpoint} --server-pubkey '{}'",
+                            self.server_pubkey_b64
+                        );
+                        copy_to_clipboard(ctx, &cmd);
+                        self.set_toast("Copied client mount command");
+                    }
+
                     if ui.add(subtle_button("Scan Local Drives")).clicked() {
                         self.local_drives = scan_local_drives(&self.local_drives);
                         self.push_log(make_log(
@@ -854,54 +887,116 @@ impl WblkGuiApp {
                     }
                 });
             });
+        });
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+        ui.add_space(12.0);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label(secondary_text("Export Target:"));
-                ui.selectable_value(&mut self.host_mode, HostMode::LocalDrives, "Local Unmounted Drives");
-                ui.selectable_value(&mut self.host_mode, HostMode::TestImage, "Sparse Raw Test Image (Rootless)");
+        // Card 2: Structured Target & Network Configuration
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 22.0;
 
-                ui.separator();
-                ui.checkbox(&mut self.host_read_only, "Read-Only (--read-only)");
-                ui.label(caption_text(
-                    if self.host_read_only {
-                        "Safe read-only mode enabled"
-                    } else {
-                        "Read/Write mode enabled"
-                    },
-                ));
+                // Col 1: Port
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(caption_text("UDP PORT"));
+                    ui.add_enabled(
+                        !self.server_ctrl.is_running(),
+                        egui::TextEdit::singleline(&mut self.host_port)
+                            .desired_width(82.0)
+                            .min_size(Vec2::new(82.0, CONTROL_HEIGHT))
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
 
+                // Col 2: Export Mode
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(caption_text("EXPORT TARGET"));
+                    ui.add_enabled_ui(!self.server_ctrl.is_running(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.selectable_value(
+                                &mut self.host_mode,
+                                HostMode::LocalDrives,
+                                "Local Unmounted Drives",
+                            );
+                            ui.selectable_value(
+                                &mut self.host_mode,
+                                HostMode::TestImage,
+                                "Sparse Test Image",
+                            );
+                        });
+                    });
+                });
+
+                // Col 3: Read-only Safety
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(caption_text("ACCESS MODE"));
+                    ui.add_enabled_ui(!self.server_ctrl.is_running(), |ui| {
+                        ui.checkbox(&mut self.host_read_only, "Read-Only (--read-only)");
+                    });
+                });
+
+                // Col 4: UDP Buffer Tuning (right-aligned)
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(subtle_button("Copy Pin PubKey")).clicked() {
-                        copy_to_clipboard(ctx, &self.server_pubkey_b64);
-                        self.set_toast("Copied Ed25519 Pin PubKey");
-                    }
-                    ui.label(mono_text(
-                        &format!("Pin: {}", truncate_mid(&self.server_pubkey_b64, 18)),
-                        11.5,
-                        TEXT_SECONDARY,
-                    ));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.label(caption_text("KERNEL UDP BUFFERS"));
+                        ui.horizontal(|ui| {
+                            if self.net_buffers.tuned {
+                                status_pill(ui, "16 MB Buffers OK", STATUS_SUCCESS);
+                            } else {
+                                status_pill(
+                                    ui,
+                                    &format!(
+                                        "{} MB Buffers",
+                                        self.net_buffers.rmem_max / (1024 * 1024)
+                                    ),
+                                    STATUS_WARNING,
+                                );
+                                if ui.add(subtle_button("Tune 16 MB")).clicked() {
+                                    self.trigger_apply_net_buffers();
+                                }
+                            }
+                            if ui.add(subtle_button("Check Net")).clicked() {
+                                self.trigger_net_check();
+                            }
+                        });
+                    });
                 });
             });
 
             if self.host_mode == HostMode::TestImage {
+                ui.add_space(10.0);
+                ui.separator();
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(secondary_text("Image Path:"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.test_image_path)
-                            .desired_width(340.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    ui.label(secondary_text("Size (MiB):"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.test_image_size_mb)
-                            .desired_width(72.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(caption_text("SPARSE IMAGE PATH"));
+                        ui.add_enabled(
+                            !self.server_ctrl.is_running(),
+                            egui::TextEdit::singleline(&mut self.test_image_path)
+                                .desired_width(420.0)
+                                .min_size(Vec2::new(420.0, CONTROL_HEIGHT))
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(caption_text("SIZE (MIB)"));
+                        ui.add_enabled(
+                            !self.server_ctrl.is_running(),
+                            egui::TextEdit::singleline(&mut self.test_image_size_mb)
+                                .desired_width(96.0)
+                                .min_size(Vec2::new(96.0, CONTROL_HEIGHT))
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
                 });
             }
         });
@@ -910,111 +1005,155 @@ impl WblkGuiApp {
         if self.server_ctrl.is_running() {
             ui.add_space(12.0);
             accent_card_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    status_pill(ui, "LIVE SERVER TELEMETRY", STATUS_SUCCESS);
-                    ui.label(mono_text(
-                        &format!(
-                            "Read {:.2} MB/s | Write {:.2} MB/s | NACK {} ({:.2}%) | Sessions {}",
-                            self.telemetry.read_mb_s,
-                            self.telemetry.write_mb_s,
-                            self.telemetry.nack_retx,
-                            self.telemetry.nack_pct,
-                            self.telemetry.sessions,
-                        ),
-                        12.0,
-                        TEXT_PRIMARY,
-                    ));
-                    if let Some(ref s) = self.active_session_label {
-                        ui.label(mono_text(s, 11.5, ACCENT_PRIMARY));
-                    }
+                ui.set_width(ui.available_width());
+                ui.columns(4, |cols| {
+                    metric_tile(
+                        &mut cols[0],
+                        "READ THROUGHPUT",
+                        &format!("{:.2} MB/s", self.telemetry.read_mb_s),
+                        None,
+                        ACCENT_PRIMARY,
+                    );
+                    metric_tile(
+                        &mut cols[1],
+                        "WRITE THROUGHPUT",
+                        &format!("{:.2} MB/s", self.telemetry.write_mb_s),
+                        None,
+                        STATUS_SUCCESS,
+                    );
+                    metric_tile(
+                        &mut cols[2],
+                        "NACK RETRANSMITS",
+                        &format!("{} ({:.2}%)", self.telemetry.nack_retx, self.telemetry.nack_pct),
+                        None,
+                        if self.telemetry.nack_retx > 0 {
+                            STATUS_WARNING
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                    );
+                    metric_tile(
+                        &mut cols[3],
+                        "ACTIVE SESSIONS",
+                        &format!("{}", self.telemetry.sessions),
+                        self.active_session_label.as_deref(),
+                        STATUS_SUCCESS,
+                    );
                 });
             });
         }
 
-        ui.add_space(14.0);
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.label(subhead_text("Local Drives Inventory (MountGuard Protected)"));
-            ui.label(secondary_text(&format!(
-                "({} selected for export)",
-                self.local_drives.iter().filter(|d| d.selected).count()
-            )));
+            let selected_cnt = self
+                .local_drives
+                .iter()
+                .filter(|d| d.selected && d.protected_reason.is_none())
+                .count();
+            ui.label(secondary_text(&format!("({selected_cnt} selected)")));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(
+                    &mut self.show_small_drives,
+                    "Show small/system partitions (< 1 GiB)",
+                );
+            });
         });
         ui.add_space(8.0);
 
-        // 2-Column Drive Card Grid
-        let available_w = ui.available_width();
-        let col_w = ((available_w - GRID_GAP) / 2.0).max(280.0);
+        let visible_indices: Vec<usize> = self
+            .local_drives
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                self.show_small_drives || d.size_bytes >= 1024 * 1024 * 1024 || d.selected
+            })
+            .map(|(i, _)| i)
+            .collect();
 
-        for pair in self.local_drives.chunks_mut(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = GRID_GAP;
-                for drive in pair.iter_mut() {
-                    ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
-                        let is_safe = drive.protected_reason.is_none();
-                        let frame = if drive.selected && is_safe {
-                            accent_card_frame()
-                        } else {
-                            card_frame()
-                        };
-                        frame.show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(subhead_text(&drive.label));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if is_safe {
-                                        status_pill(ui, "SAFE (unmounted)", STATUS_SUCCESS);
-                                    } else {
-                                        status_pill(ui, "PROTECTED", STATUS_DANGER);
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(mono_text(
-                                    &drive.path.display().to_string(),
-                                    12.5,
-                                    ACCENT_PRIMARY,
-                                ));
-                                ui.label(secondary_text("•"));
-                                ui.label(mono_text(
-                                    &format_bytes(drive.size_bytes),
-                                    12.5,
-                                    TEXT_PRIMARY,
-                                ));
-                                ui.label(secondary_text("•"));
-                                ui.label(caption_text(if drive.is_partition {
-                                    "Partition"
+        let is_running = self.server_ctrl.is_running();
+        let ro_mode = self.host_read_only;
+
+        for pair in visible_indices.chunks(2) {
+            ui.columns(2, |cols| {
+                for (slot, &idx) in pair.iter().enumerate() {
+                    let drive = &mut self.local_drives[idx];
+                    let is_safe = drive.protected_reason.is_none();
+                    let frame = if drive.selected && is_safe {
+                        accent_card_frame()
+                    } else {
+                        card_frame()
+                    };
+                    frame.show(&mut cols[slot], |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(112.0);
+
+                        // Row 1: Title + Status Pill
+                        ui.horizontal(|ui| {
+                            ui.label(subhead_text(&drive.label));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if is_safe {
+                                    status_pill(ui, "SAFE (unmounted)", STATUS_SUCCESS);
                                 } else {
-                                    "Whole Disk"
-                                }));
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if let Some(ref reason) = drive.protected_reason {
-                                    ui.label(
-                                        RichText::new(format!("Refused: {reason}"))
-                                            .size(11.5)
-                                            .color(STATUS_DANGER),
-                                    );
-                                } else {
-                                    let running = self.server_ctrl.is_running();
-                                    ui.add_enabled_ui(!running, |ui| {
-                                        ui.checkbox(&mut drive.selected, "Include in export");
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let mode_col = if self.host_read_only {
-                                            STATUS_WARNING
-                                        } else {
-                                            ACCENT_PRIMARY
-                                        };
-                                        ui.label(mono_text(
-                                            if self.host_read_only { "RO" } else { "RW" },
-                                            11.5,
-                                            mode_col,
-                                        ));
-                                    });
+                                    status_pill(ui, "PROTECTED", STATUS_DANGER);
                                 }
                             });
+                        });
+
+                        ui.add_space(4.0);
+                        // Row 2: Device path, size, type
+                        ui.horizontal(|ui| {
+                            ui.label(mono_text(
+                                &drive.path.display().to_string(),
+                                13.5,
+                                ACCENT_PRIMARY,
+                            ));
+                            ui.label(secondary_text("•"));
+                            ui.label(mono_text(
+                                &format_bytes(drive.size_bytes),
+                                13.5,
+                                TEXT_PRIMARY,
+                            ));
+                            ui.label(secondary_text("•"));
+                            ui.label(secondary_text(if drive.is_partition {
+                                "Partition"
+                            } else {
+                                "Whole Disk"
+                            }));
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Row 3: Export toggle or Protection reason
+                        ui.horizontal(|ui| {
+                            if let Some(ref reason) = drive.protected_reason {
+                                let short = truncate_end(reason, 44);
+                                ui.label(
+                                    RichText::new(format!("Refused: {short}"))
+                                        .size(12.5)
+                                        .color(STATUS_DANGER),
+                                )
+                                .on_hover_text(reason);
+                            } else {
+                                ui.add_enabled_ui(!is_running, |ui| {
+                                    ui.checkbox(&mut drive.selected, "Include in export");
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mode_col = if ro_mode {
+                                        STATUS_WARNING
+                                    } else {
+                                        ACCENT_PRIMARY
+                                    };
+                                    ui.label(mono_text(
+                                        if ro_mode { "RO" } else { "RW" },
+                                        12.5,
+                                        mode_col,
+                                    ).strong());
+                                });
+                            }
                         });
                     });
                 }
@@ -1025,17 +1164,21 @@ impl WblkGuiApp {
 
     fn render_drives_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(title_text("Remote Drives (WBLK Client)"));
+        ui.add_space(2.0);
         ui.label(secondary_text(
             "Connect to another WBLK host (such as your MacBook running wblk-server-mac or this host on loopback) to inspect its encrypted drive catalog.",
         ));
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(secondary_text("Server:"));
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.label(caption_text("SERVER ENDPOINT"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.remote_endpoint)
-                        .desired_width(210.0)
+                        .desired_width(230.0)
+                        .min_size(Vec2::new(230.0, CONTROL_HEIGHT))
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.checkbox(&mut self.remote_use_tofu, "TOFU if unknown");
@@ -1079,11 +1222,11 @@ impl WblkGuiApp {
 
             if let Some(ref err) = self.remote_error {
                 ui.add_space(8.0);
-                ui.label(RichText::new(err).size(12.0).color(STATUS_DANGER));
+                ui.label(RichText::new(err).size(13.0).color(STATUS_DANGER));
             }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(16.0);
 
         if let Some(probe) = self.remote_probe_result.clone() {
             ui.horizontal(|ui| {
@@ -1099,67 +1242,61 @@ impl WblkGuiApp {
                     }
                 });
             });
-            ui.add_space(8.0);
-
-            let available_w = ui.available_width();
-            let col_w = ((available_w - GRID_GAP) / 2.0).max(280.0);
+            ui.add_space(10.0);
 
             for pair in probe.body.drives.chunks(2) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GRID_GAP;
-                    for (local_offset, d) in pair.iter().enumerate() {
-                        let _ = local_offset;
+                ui.columns(2, |cols| {
+                    for (slot, d) in pair.iter().enumerate() {
                         let is_ro = (d.flags & DRIVE_FLAG_READ_ONLY) != 0;
                         let is_odirect = (d.flags & DRIVE_FLAG_O_DIRECT) != 0
                             || (probe.body.capabilities & CAP_O_DIRECT_ACTIVE) != 0;
                         let total_bytes = d.total_blocks * d.block_size as u64;
 
-                        ui.allocate_ui(Vec2::new(col_w, 0.0), |ui| {
-                            card_frame().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(subhead_text(&d.label));
-                                    ui.label(mono_text(
-                                        &format!("ID #{}", d.drive_id),
-                                        11.5,
-                                        ACCENT_PRIMARY,
-                                    ));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        status_pill(
-                                            ui,
-                                            if is_ro { "Read-Only" } else { "Read/Write" },
-                                            if is_ro { STATUS_WARNING } else { STATUS_SUCCESS },
-                                        );
-                                    });
+                        card_frame().show(&mut cols[slot], |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(122.0);
+                            ui.horizontal(|ui| {
+                                ui.label(subhead_text(&d.label));
+                                ui.label(mono_text(
+                                    &format!("ID #{}", d.drive_id),
+                                    12.5,
+                                    ACCENT_PRIMARY,
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    status_pill(
+                                        ui,
+                                        if is_ro { "Read-Only" } else { "Read/Write" },
+                                        if is_ro { STATUS_WARNING } else { STATUS_SUCCESS },
+                                    );
                                 });
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(mono_text(&format_bytes(total_bytes), 13.0, TEXT_PRIMARY));
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(mono_text(&format_bytes(total_bytes), 14.0, TEXT_PRIMARY));
+                                ui.label(secondary_text("•"));
+                                ui.label(mono_text(
+                                    &format!("{} B blocks", d.block_size),
+                                    13.0,
+                                    TEXT_SECONDARY,
+                                ));
+                                if is_odirect {
                                     ui.label(secondary_text("•"));
-                                    ui.label(mono_text(
-                                        &format!("{} B blocks", d.block_size),
-                                        12.0,
-                                        TEXT_SECONDARY,
-                                    ));
-                                    if is_odirect {
-                                        ui.label(secondary_text("•"));
-                                        ui.label(mono_text("O_DIRECT", 11.5, ACCENT_PRIMARY));
+                                    ui.label(mono_text("O_DIRECT", 12.5, ACCENT_PRIMARY));
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(primary_button("Benchmark This Drive")).clicked() {
+                                    if let Some(pos) = probe
+                                        .body
+                                        .drives
+                                        .iter()
+                                        .position(|x| x.drive_id == d.drive_id)
+                                    {
+                                        self.bench_drive_idx = pos;
                                     }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(primary_button("Benchmark This Drive")).clicked() {
-                                        if let Some(pos) = probe
-                                            .body
-                                            .drives
-                                            .iter()
-                                            .position(|x| x.drive_id == d.drive_id)
-                                        {
-                                            self.bench_drive_idx = pos;
-                                        }
-                                        self.active_tab = SidebarTab::Benchmark;
-                                    }
-                                });
+                                    self.active_tab = SidebarTab::Benchmark;
+                                }
                             });
                         });
                     }
@@ -1170,7 +1307,7 @@ impl WblkGuiApp {
             card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(subhead_text("No remote server connected yet"));
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(secondary_text(
                     "Enter a WBLK endpoint above and click Scan Drives, or switch to Host Server to share this HP Pavilion's local drives.",
                 ));
@@ -1180,13 +1317,15 @@ impl WblkGuiApp {
 
     fn render_benchmark_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(title_text("Benchmark & Live Telemetry"));
+        ui.add_space(2.0);
         ui.label(secondary_text(
             "Real-time server metrics from wblk-server plus direct encrypted UDP latency/throughput analysis.",
         ));
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         // Live Host Server Telemetry Card
         card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(subhead_text("Live Linux Server Telemetry"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1201,72 +1340,68 @@ impl WblkGuiApp {
                     }
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
             ui.columns(4, |cols| {
-                cols[0].vertical(|ui| {
-                    ui.label(caption_text("READ THROUGHPUT"));
-                    ui.label(mono_text(
-                        &format!("{:.2} MB/s", self.telemetry.read_mb_s),
-                        22.0,
-                        ACCENT_PRIMARY,
-                    ));
-                    throughput_bar(ui, self.telemetry.read_mb_s, 125.0, ACCENT_PRIMARY);
-                });
-                cols[1].vertical(|ui| {
-                    ui.label(caption_text("WRITE THROUGHPUT"));
-                    ui.label(mono_text(
-                        &format!("{:.2} MB/s", self.telemetry.write_mb_s),
-                        22.0,
-                        STATUS_SUCCESS,
-                    ));
-                    throughput_bar(ui, self.telemetry.write_mb_s, 125.0, STATUS_SUCCESS);
-                });
-                cols[2].vertical(|ui| {
-                    ui.label(caption_text("NACK RETRANSMITS"));
-                    ui.label(mono_text(
-                        &format!("{} ({:.2}%)", self.telemetry.nack_retx, self.telemetry.nack_pct),
-                        20.0,
-                        if self.telemetry.nack_retx > 0 {
-                            STATUS_WARNING
-                        } else {
-                            TEXT_PRIMARY
-                        },
-                    ));
-                    ui.label(mono_text(
-                        &format!("Ring Miss: {}", self.telemetry.ring_misses),
-                        11.5,
-                        TEXT_SECONDARY,
-                    ));
-                });
-                cols[3].vertical(|ui| {
-                    ui.label(caption_text("SECURITY & KEY FINGERPRINT"));
-                    ui.label(mono_text(
-                        &format!(
-                            "Auth/Replay: {}/{}",
-                            self.telemetry.auth_failures, self.telemetry.replays_dropped
-                        ),
-                        16.0,
-                        if self.telemetry.auth_failures + self.telemetry.replays_dropped > 0 {
-                            STATUS_DANGER
-                        } else {
-                            STATUS_SUCCESS
-                        },
-                    ));
-                    let fp = if self.telemetry.key_fingerprint.is_empty() {
-                        "none"
+                metric_tile(
+                    &mut cols[0],
+                    "READ THROUGHPUT",
+                    &format!("{:.2} MB/s", self.telemetry.read_mb_s),
+                    None,
+                    ACCENT_PRIMARY,
+                );
+                cols[0].add_space(4.0);
+                throughput_bar(&mut cols[0], self.telemetry.read_mb_s, 125.0, ACCENT_PRIMARY);
+
+                metric_tile(
+                    &mut cols[1],
+                    "WRITE THROUGHPUT",
+                    &format!("{:.2} MB/s", self.telemetry.write_mb_s),
+                    None,
+                    STATUS_SUCCESS,
+                );
+                cols[1].add_space(4.0);
+                throughput_bar(&mut cols[1], self.telemetry.write_mb_s, 125.0, STATUS_SUCCESS);
+
+                metric_tile(
+                    &mut cols[2],
+                    "NACK RETRANSMITS",
+                    &format!("{} ({:.2}%)", self.telemetry.nack_retx, self.telemetry.nack_pct),
+                    Some(&format!("Ring Miss: {}", self.telemetry.ring_misses)),
+                    if self.telemetry.nack_retx > 0 {
+                        STATUS_WARNING
                     } else {
-                        &self.telemetry.key_fingerprint
-                    };
-                    ui.label(mono_text(&format!("KeyFP: {fp}"), 11.5, ACCENT_PRIMARY));
-                });
+                        TEXT_PRIMARY
+                    },
+                );
+
+                let fp = if self.telemetry.key_fingerprint.is_empty() {
+                    "none"
+                } else {
+                    &self.telemetry.key_fingerprint
+                };
+                metric_tile(
+                    &mut cols[3],
+                    "SECURITY & KEYFP",
+                    &format!(
+                        "{} / {}",
+                        self.telemetry.auth_failures, self.telemetry.replays_dropped
+                    ),
+                    Some(&format!("KeyFP: {fp}")),
+                    if self.telemetry.auth_failures + self.telemetry.replays_dropped > 0 {
+                        STATUS_DANGER
+                    } else {
+                        STATUS_SUCCESS
+                    },
+                );
             });
 
             if !self.telemetry.read_history.is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 ui.label(caption_text("RECENT READ MB/S SPARKLINE"));
+                ui.add_space(4.0);
                 let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width().max(120.0), 34.0),
+                    Vec2::new(ui.available_width().max(120.0), 40.0),
                     egui::Sense::hover(),
                 );
                 let p = ui.painter();
@@ -1296,53 +1431,80 @@ impl WblkGuiApp {
 
         // Remote Benchmark Runner Card
         card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(subhead_text("Encrypted UDP Benchmark Runner"));
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(secondary_text("Endpoint:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.remote_endpoint)
-                        .desired_width(180.0)
-                        .font(egui::TextStyle::Monospace),
-                );
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(caption_text("ENDPOINT"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.remote_endpoint)
+                            .desired_width(210.0)
+                            .min_size(Vec2::new(210.0, CONTROL_HEIGHT))
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
 
                 if let Some(ref probe) = self.remote_probe_result {
-                    ui.label(secondary_text("Drive:"));
-                    let sel_label = probe
-                        .body
-                        .drives
-                        .get(self.bench_drive_idx)
-                        .map(|d| format!("#{} {}", d.drive_id, d.label))
-                        .unwrap_or_else(|| "Drive #0".to_string());
-                    egui::ComboBox::from_id_salt("bench_drive_sel")
-                        .selected_text(sel_label)
-                        .show_ui(ui, |ui| {
-                            for (idx, d) in probe.body.drives.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut self.bench_drive_idx,
-                                    idx,
-                                    format!("#{} {}", d.drive_id, d.label),
-                                );
-                            }
-                        });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(caption_text("TARGET DRIVE"));
+                        let sel_label = probe
+                            .body
+                            .drives
+                            .get(self.bench_drive_idx)
+                            .map(|d| format!("#{} {}", d.drive_id, d.label))
+                            .unwrap_or_else(|| "Drive #0".to_string());
+                        egui::ComboBox::from_id_salt("bench_drive_sel")
+                            .selected_text(sel_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, d) in probe.body.drives.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.bench_drive_idx,
+                                        idx,
+                                        format!("#{} {}", d.drive_id, d.label),
+                                    );
+                                }
+                            });
+                    });
                 }
 
-                ui.label(secondary_text("Window:"));
-                for w in [16u16, 32, 64, 128] {
-                    ui.selectable_value(&mut self.bench_window_blocks, w, format!("{w}"));
-                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(caption_text("WINDOW BLOCKS"));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for w in [16u16, 32, 64, 128] {
+                            ui.selectable_value(&mut self.bench_window_blocks, w, format!("{w}"));
+                        }
+                    });
+                });
 
-                ui.label(secondary_text("Transfer:"));
-                for m in [8u64, 16, 32, 64] {
-                    ui.selectable_value(&mut self.bench_transfer_mib, m, format!("{m} MiB"));
-                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(caption_text("TRANSFER SIZE"));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for m in [8u64, 16, 32, 64] {
+                            ui.selectable_value(&mut self.bench_transfer_mib, m, format!("{m} MiB"));
+                        }
+                    });
+                });
             });
 
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
                 ui.checkbox(&mut self.bench_read_only, "Read-Only Safety");
                 ui.checkbox(&mut self.bench_read_ahead, "32-Block Read-Ahead");
-                ui.label(mono_text(&self.bench_status, 11.5, TEXT_SECONDARY));
+                ui.label(mono_text(&self.bench_status, 12.5, TEXT_SECONDARY));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let btn = primary_button(if self.bench_busy {
@@ -1365,19 +1527,25 @@ impl WblkGuiApp {
                     ui.horizontal(|ui| {
                         ui.label(subhead_text(&phase.name));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono_text(
-                                &format!("{:.2} MB/s • {:.0} ops/s", phase.mb_per_sec, phase.ops_per_sec),
-                                15.0,
-                                ACCENT_PRIMARY,
-                            ));
+                            ui.label(
+                                mono_text(
+                                    &format!(
+                                        "{:.2} MB/s • {:.0} ops/s",
+                                        phase.mb_per_sec, phase.ops_per_sec
+                                    ),
+                                    16.0,
+                                    ACCENT_PRIMARY,
+                                )
+                                .strong(),
+                            );
                         });
                     });
-                    ui.add_space(6.0);
-                    throughput_bar(ui, phase.mb_per_sec, 125.0, ACCENT_PRIMARY);
                     ui.add_space(8.0);
+                    throughput_bar(ui, phase.mb_per_sec, 125.0, ACCENT_PRIMARY);
+                    ui.add_space(10.0);
                     ui.label(mono_text(
                         &format!(
-                            "avg {:.2} ms | p50 {:.2} ms | p95 {:.2} ms | p99 {:.2} ms | nacks {} | retx {} | loss {:.3}% | blocks {}",
+                            "avg {:.2} ms  |  p50 {:.2} ms  |  p95 {:.2} ms  |  p99 {:.2} ms  |  nacks {}  |  retx {}  |  loss {:.3}%  |  blocks {}",
                             phase.avg_ms,
                             phase.p50_ms,
                             phase.p95_ms,
@@ -1387,7 +1555,7 @@ impl WblkGuiApp {
                             phase.loss_pct,
                             phase.blocks_completed,
                         ),
-                        12.0,
+                        12.5,
                         TEXT_SECONDARY,
                     ));
                 });
@@ -1398,17 +1566,18 @@ impl WblkGuiApp {
 
     fn render_security_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(title_text("Security & Trust"));
+        ui.add_space(2.0);
         ui.label(secondary_text(
             "WBLK v1 cryptographic identity, hardware-accelerated AES-256-GCM parameters, and pinned servers.",
         ));
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
-        // Cipher Profile Card
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(subhead_text("Immutable Cipher Profile"));
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 for pill in [
                     "X25519 Ephemeral ECDH",
                     "Ed25519 Server Pinning (TOFU)",
@@ -1423,24 +1592,25 @@ impl WblkGuiApp {
 
         ui.add_space(12.0);
 
-        // Local Server Identity Card
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(subhead_text("This Machine's Server Identity (Ed25519)"));
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(mono_text(
                 &format!("Key File: {}", self.identity_key_path.display()),
-                12.0,
+                12.5,
                 TEXT_SECONDARY,
             ));
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
                 ui.label(secondary_text("Pin PubKey:"));
-                ui.label(mono_text(&self.server_pubkey_b64, 13.0, STATUS_SUCCESS));
-                if ui.add(primary_button("Copy PubKey")).clicked() {
-                    copy_to_clipboard(ctx, &self.server_pubkey_b64);
-                    self.set_toast("Copied Ed25519 Pin PubKey");
-                }
+                ui.label(mono_text(&self.server_pubkey_b64, 14.0, STATUS_SUCCESS).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Copy PubKey")).clicked() {
+                        copy_to_clipboard(ctx, &self.server_pubkey_b64);
+                        self.set_toast("Copied Ed25519 Pin PubKey");
+                    }
+                });
             });
 
             let client_cmd = format!(
@@ -1449,10 +1619,11 @@ impl WblkGuiApp {
                 self.host_port.trim(),
                 self.server_pubkey_b64
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             elevated_frame().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(mono_text(&client_cmd, 12.0, TEXT_PRIMARY));
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(mono_text(&client_cmd, 12.5, TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(subtle_button("Copy Client Command")).clicked() {
                             copy_to_clipboard(ctx, &client_cmd);
@@ -1465,7 +1636,6 @@ impl WblkGuiApp {
 
         ui.add_space(12.0);
 
-        // Known Servers Viewer/Editor
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1479,7 +1649,7 @@ impl WblkGuiApp {
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             let entries: Vec<(String, [u8; 32])> = self
                 .known_servers
@@ -1491,76 +1661,91 @@ impl WblkGuiApp {
             if entries.is_empty() {
                 ui.label(secondary_text("No pinned remote endpoints yet."));
             } else {
-                for (ep, pk) in entries {
-                    let b64 = encode_pubkey_base64(&pk);
-                    elevated_frame().show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(mono_text(&ep, 12.5, ACCENT_PRIMARY));
-                            ui.label(mono_text(&b64, 12.0, TEXT_PRIMARY));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(danger_button("Remove")).clicked() {
-                                    let _ = self.known_servers.remove(&ep);
-                                    self.set_toast(format!("Removed {ep}"));
-                                }
+                egui::Grid::new("known_servers_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing(Vec2::new(20.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.label(caption_text("ENDPOINT"));
+                        ui.label(caption_text("ED25519 PUBLIC KEY (BASE64)"));
+                        ui.label(caption_text("ACTIONS"));
+                        ui.end_row();
+
+                        for (ep, pk) in entries {
+                            let b64 = encode_pubkey_base64(&pk);
+                            ui.label(mono_text(&ep, 13.5, ACCENT_PRIMARY));
+                            ui.label(mono_text(&b64, 13.0, TEXT_PRIMARY));
+                            ui.horizontal(|ui| {
                                 if ui.add(subtle_button("Copy")).clicked() {
                                     copy_to_clipboard(ctx, &b64);
                                     self.set_toast("Copied key");
                                 }
+                                if ui.add(danger_button("Remove")).clicked() {
+                                    let _ = self.known_servers.remove(&ep);
+                                    self.set_toast(format!("Removed {ep}"));
+                                }
                             });
-                        });
+                            ui.end_row();
+                        }
                     });
-                    ui.add_space(4.0);
-                }
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.separator();
+            ui.add_space(10.0);
+            ui.label(subhead_text("Add or Update Pinned Server"));
             ui.add_space(8.0);
-            ui.label(body_text("Add or Update Pinned Server"));
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(secondary_text("Endpoint:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_pin_endpoint)
                         .hint_text("192.168.100.50:9876")
-                        .desired_width(175.0)
+                        .desired_width(190.0)
+                        .min_size(Vec2::new(190.0, CONTROL_HEIGHT))
                         .font(egui::TextStyle::Monospace),
                 );
-                ui.label(secondary_text("Base64 PubKey:"));
+                ui.label(secondary_text("PubKey:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_pin_pubkey)
                         .hint_text("44-char base64 Ed25519 key")
-                        .desired_width(290.0)
+                        .desired_width(340.0)
+                        .min_size(Vec2::new(340.0, CONTROL_HEIGHT))
                         .font(egui::TextStyle::Monospace),
                 );
-                if ui.add(primary_button("Pin Key")).clicked() {
-                    let ep = self.new_pin_endpoint.trim().to_string();
-                    if ep.is_empty() {
-                        self.pin_form_msg = Some(("Endpoint cannot be empty".to_string(), false));
-                    } else {
-                        match parse_pubkey_base64(&self.new_pin_pubkey) {
-                            Ok(pk) => match self.known_servers.pin(&ep, &pk) {
-                                Ok(()) => {
-                                    self.pin_form_msg =
-                                        Some((format!("Pinned key for {ep}"), true));
-                                    self.new_pin_endpoint.clear();
-                                    self.new_pin_pubkey.clear();
-                                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(primary_button("Pin Key")).clicked() {
+                        let ep = self.new_pin_endpoint.trim().to_string();
+                        if ep.is_empty() {
+                            self.pin_form_msg =
+                                Some(("Endpoint cannot be empty".to_string(), false));
+                        } else {
+                            match parse_pubkey_base64(&self.new_pin_pubkey) {
+                                Ok(pk) => match self.known_servers.pin(&ep, &pk) {
+                                    Ok(()) => {
+                                        self.pin_form_msg =
+                                            Some((format!("Pinned key for {ep}"), true));
+                                        self.new_pin_endpoint.clear();
+                                        self.new_pin_pubkey.clear();
+                                    }
+                                    Err(e) => {
+                                        self.pin_form_msg =
+                                            Some((format!("Save failed: {e}"), false));
+                                    }
+                                },
                                 Err(e) => {
-                                    self.pin_form_msg = Some((format!("Save failed: {e}"), false));
+                                    self.pin_form_msg = Some((e, false));
                                 }
-                            },
-                            Err(e) => {
-                                self.pin_form_msg = Some((e, false));
                             }
                         }
                     }
-                }
+                });
             });
             if let Some((ref msg, ok)) = self.pin_form_msg {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(msg)
-                        .size(12.0)
+                        .size(13.0)
                         .color(if ok { STATUS_SUCCESS } else { STATUS_DANGER }),
                 );
             }
@@ -1569,23 +1754,39 @@ impl WblkGuiApp {
 
     fn render_logs_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(title_text("Activity & Logs"));
+        ui.add_space(2.0);
         ui.label(secondary_text(
             "Real-time monospace event and daemon output stream.",
         ));
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(secondary_text("Filter:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_search)
                         .hint_text("Search text...")
-                        .desired_width(200.0),
+                        .desired_width(210.0)
+                        .min_size(Vec2::new(210.0, CONTROL_HEIGHT)),
                 );
                 ui.selectable_value(&mut self.log_source_filter, LogFilterSource::All, "All");
-                ui.selectable_value(&mut self.log_source_filter, LogFilterSource::Server, "Server");
-                ui.selectable_value(&mut self.log_source_filter, LogFilterSource::Client, "Client");
-                ui.selectable_value(&mut self.log_source_filter, LogFilterSource::System, "System");
+                ui.selectable_value(
+                    &mut self.log_source_filter,
+                    LogFilterSource::Server,
+                    "Server",
+                );
+                ui.selectable_value(
+                    &mut self.log_source_filter,
+                    LogFilterSource::Client,
+                    "Client",
+                );
+                ui.selectable_value(
+                    &mut self.log_source_filter,
+                    LogFilterSource::System,
+                    "System",
+                );
                 ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1605,17 +1806,20 @@ impl WblkGuiApp {
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         let q = self.log_search.trim().to_lowercase();
+        let avail_h = (ui.available_height() - 16.0).max(300.0);
 
         egui::Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(avail_h);
                 ScrollArea::vertical()
-                    .max_height(460.0)
+                    .max_height(avail_h)
                     .stick_to_bottom(self.log_auto_scroll)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1641,14 +1845,28 @@ impl WblkGuiApp {
                                 LogLevel::Error => STATUS_DANGER,
                                 LogLevel::Success => STATUS_SUCCESS,
                             };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(mono_text(&entry.timestamp, 11.5, TEXT_MUTED));
-                                ui.label(mono_text(
-                                    &format!("[{}]", entry.source),
-                                    11.5,
-                                    ACCENT_PRIMARY,
-                                ));
-                                ui.label(mono_text(&entry.message, 12.0, msg_col));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.add_sized(
+                                    [74.0, 20.0],
+                                    egui::Label::new(mono_text(
+                                        &entry.timestamp,
+                                        12.5,
+                                        TEXT_MUTED,
+                                    )),
+                                );
+                                ui.add_sized(
+                                    [78.0, 20.0],
+                                    egui::Label::new(mono_text(
+                                        &format!("[{}]", entry.source),
+                                        12.5,
+                                        ACCENT_PRIMARY,
+                                    )),
+                                );
+                                ui.add(
+                                    egui::Label::new(mono_text(&entry.message, 13.0, msg_col))
+                                        .wrap(),
+                                );
                             });
                         }
                     });
@@ -1656,7 +1874,6 @@ impl WblkGuiApp {
     }
 
     fn render_setup_wizard_modal(&mut self, ctx: &egui::Context) {
-        // Dim backdrop
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("wizard_backdrop"))
             .fixed_pos(screen.min)
@@ -1666,14 +1883,14 @@ impl WblkGuiApp {
                 ui.painter().rect_filled(
                     r,
                     CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
                 );
             });
 
         egui::Window::new("Wireless Block Bridge — Setup & Initialization")
             .id(egui::Id::new("wblk_setup_wizard"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(640.0, 500.0))
+            .fixed_size(Vec2::new(720.0, 560.0))
             .collapsible(false)
             .resizable(false)
             .frame(
@@ -1681,7 +1898,7 @@ impl WblkGuiApp {
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER_ACCENT))
                     .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(20)),
+                    .inner_margin(egui::Margin::same(22)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1699,13 +1916,13 @@ impl WblkGuiApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 if self.wizard_step == 1 {
                     ui.label(secondary_text(
                         "Select how this HP Pavilion participates on your encrypted LAN / 5 GHz Wi-Fi storage bridge.",
                     ));
-                    ui.add_space(14.0);
+                    ui.add_space(16.0);
 
                     ui.columns(2, |cols| {
                         let host_sel = self.wizard_role == WizardRole::Host;
@@ -1716,11 +1933,12 @@ impl WblkGuiApp {
                         };
                         let hresp = hframe
                             .show(&mut cols[0], |ui| {
-                                ui.set_min_height(180.0);
+                                ui.set_width(ui.available_width());
+                                ui.set_min_height(225.0);
                                 status_pill(ui, "RECOMMENDED FOR HP PAVILION", ACCENT_PRIMARY);
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
                                 ui.label(subhead_text("Host This Machine (Server)"));
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                                 ui.label(secondary_text(
                                     "Expose local unmounted drives (Sage Cradle 2, Sage's Cradle, New Volume), an attached USB-C SSD, or a sparse test image to macOS over AES-256-GCM UDP.",
                                 ));
@@ -1739,11 +1957,12 @@ impl WblkGuiApp {
                         };
                         let cresp = cframe
                             .show(&mut cols[1], |ui| {
-                                ui.set_min_height(180.0);
+                                ui.set_width(ui.available_width());
+                                ui.set_min_height(225.0);
                                 status_pill(ui, "REMOTE STORAGE CLIENT", ACCENT_COBALT);
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
                                 ui.label(subhead_text("Connect as Client"));
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                                 ui.label(secondary_text(
                                     "Connect to another WBLK v1 host (such as your MacBook running wblk-server-mac) with TOFU or explicit Ed25519 key pinning and UDP benchmarking.",
                                 ));
@@ -1755,16 +1974,23 @@ impl WblkGuiApp {
                         }
                     });
 
-                    ui.add_space(20.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(primary_button("Next ->")).clicked() {
-                            self.wizard_step = 2;
-                        }
+                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(primary_button("Next ->")).clicked() {
+                                    self.wizard_step = 2;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
                     });
                 } else if self.wizard_role == WizardRole::Host {
                     elevated_frame().show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(secondary_text("Target:"));
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            ui.label(caption_text("TARGET"));
                             ui.selectable_value(
                                 &mut self.host_mode,
                                 HostMode::LocalDrives,
@@ -1775,22 +2001,28 @@ impl WblkGuiApp {
                                 HostMode::TestImage,
                                 "Sparse Test Image",
                             );
-                            ui.label(secondary_text("UDP Port:"));
+                            ui.label(caption_text("PORT"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.host_port)
-                                    .desired_width(64.0)
+                                    .desired_width(72.0)
+                                    .min_size(Vec2::new(72.0, CONTROL_HEIGHT))
                                     .font(egui::TextStyle::Monospace),
                             );
                             ui.checkbox(&mut self.host_read_only, "Read-Only");
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
                     if self.host_mode == HostMode::LocalDrives {
                         ui.label(body_text("Select Safe Unmounted Drives:"));
-                        ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
+                        ui.add_space(4.0);
+                        ScrollArea::vertical().max_height(165.0).show(ui, |ui| {
                             for d in &mut self.local_drives {
-                                if d.protected_reason.is_none() {
+                                if d.protected_reason.is_none()
+                                    && (self.show_small_drives
+                                        || d.size_bytes >= 1024 * 1024 * 1024
+                                        || d.selected)
+                                {
                                     ui.horizontal(|ui| {
                                         ui.checkbox(
                                             &mut d.selected,
@@ -1798,7 +2030,7 @@ impl WblkGuiApp {
                                         );
                                         ui.label(mono_text(
                                             &d.path.display().to_string(),
-                                            11.5,
+                                            12.5,
                                             ACCENT_PRIMARY,
                                         ));
                                     });
@@ -1810,13 +2042,15 @@ impl WblkGuiApp {
                             ui.label(secondary_text("Path:"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.test_image_path)
-                                    .desired_width(350.0)
+                                    .desired_width(380.0)
+                                    .min_size(Vec2::new(380.0, CONTROL_HEIGHT))
                                     .font(egui::TextStyle::Monospace),
                             );
                             ui.label(secondary_text("MiB:"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.test_image_size_mb)
-                                    .desired_width(64.0)
+                                    .desired_width(72.0)
+                                    .min_size(Vec2::new(72.0, CONTROL_HEIGHT))
                                     .font(egui::TextStyle::Monospace),
                             );
                         });
@@ -1824,10 +2058,11 @@ impl WblkGuiApp {
 
                     ui.add_space(10.0);
                     elevated_frame().show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
                             ui.label(mono_text(
                                 &format!("LAN: {}:{}", self.lan_ip, self.host_port.trim()),
-                                12.0,
+                                13.0,
                                 ACCENT_PRIMARY,
                             ));
                             ui.separator();
@@ -1840,39 +2075,43 @@ impl WblkGuiApp {
                                 }
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(mono_text(
                             &format!("Pin PubKey: {}", self.server_pubkey_b64),
-                            11.5,
+                            12.5,
                             STATUS_SUCCESS,
                         ));
                     });
 
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(subtle_button("<- Back")).clicked() {
-                            self.wizard_step = 1;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(primary_button("Start Hosting Now")).clicked() {
-                                self.active_tab = SidebarTab::HostServer;
-                                self.wizard_open = false;
-                                self.start_host_server();
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(subtle_button("<- Back")).clicked() {
+                                self.wizard_step = 1;
                             }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(primary_button("Start Hosting Now")).clicked() {
+                                    self.active_tab = SidebarTab::HostServer;
+                                    self.wizard_open = false;
+                                    self.start_host_server();
+                                }
+                            });
                         });
+                        ui.add_space(8.0);
+                        ui.separator();
                     });
                 } else {
-                    // Client Initialization
                     elevated_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(secondary_text("Remote Host (IP:Port):"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.remote_endpoint)
-                                    .desired_width(240.0)
+                                    .desired_width(250.0)
+                                    .min_size(Vec2::new(250.0, CONTROL_HEIGHT))
                                     .font(egui::TextStyle::Monospace),
                             );
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.label(secondary_text("Trust Method:"));
                             ui.selectable_value(
@@ -1887,66 +2126,71 @@ impl WblkGuiApp {
                             );
                         });
                         if self.wizard_trust_choice == ClientTrustChoice::ExplicitKey {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.wizard_explicit_pubkey)
                                     .hint_text("Base64 Ed25519 Pin PubKey")
-                                    .desired_width(480.0)
+                                    .desired_width(540.0)
+                                    .min_size(Vec2::new(540.0, CONTROL_HEIGHT))
                                     .font(egui::TextStyle::Monospace),
                             );
                         }
                     });
 
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     if let Some(ref ok_msg) = self.wizard_probe_ok {
                         status_pill(ui, ok_msg, STATUS_SUCCESS);
                     } else if let Some(ref err_msg) = self.wizard_probe_error {
-                        ui.label(RichText::new(err_msg).size(12.0).color(STATUS_DANGER));
+                        ui.label(RichText::new(err_msg).size(13.0).color(STATUS_DANGER));
                     }
 
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(subtle_button("<- Back")).clicked() {
-                            self.wizard_step = 1;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(subtle_button("Continue to Drives")).clicked() {
-                                self.active_tab = SidebarTab::Drives;
-                                self.wizard_open = false;
-                                self.save_prefs();
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(subtle_button("<- Back")).clicked() {
+                                self.wizard_step = 1;
                             }
-                            let test_btn = primary_button(if self.wizard_probe_busy {
-                                "Testing..."
-                            } else {
-                                "Test Connection & Pin Key"
-                            });
-                            if ui.add_enabled(!self.wizard_probe_busy, test_btn).clicked() {
-                                let ep = self.remote_endpoint.trim().to_string();
-                                let trust = match self.wizard_trust_choice {
-                                    ClientTrustChoice::Tofu => TrustMode::TrustOnFirstUse,
-                                    ClientTrustChoice::ExplicitKey => {
-                                        match parse_pubkey_base64(&self.wizard_explicit_pubkey) {
-                                            Ok(k) => TrustMode::PinnedKey(k),
-                                            Err(e) => {
-                                                self.wizard_probe_error = Some(e);
-                                                return;
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(subtle_button("Continue to Drives")).clicked() {
+                                    self.active_tab = SidebarTab::Drives;
+                                    self.wizard_open = false;
+                                    self.save_prefs();
+                                }
+                                let test_btn = primary_button(if self.wizard_probe_busy {
+                                    "Testing..."
+                                } else {
+                                    "Test Connection & Pin Key"
+                                });
+                                if ui.add_enabled(!self.wizard_probe_busy, test_btn).clicked() {
+                                    let ep = self.remote_endpoint.trim().to_string();
+                                    let trust = match self.wizard_trust_choice {
+                                        ClientTrustChoice::Tofu => TrustMode::TrustOnFirstUse,
+                                        ClientTrustChoice::ExplicitKey => {
+                                            match parse_pubkey_base64(&self.wizard_explicit_pubkey)
+                                            {
+                                                Ok(k) => TrustMode::PinnedKey(k),
+                                                Err(e) => {
+                                                    self.wizard_probe_error = Some(e);
+                                                    return;
+                                                }
                                             }
                                         }
-                                    }
-                                };
-                                self.trigger_remote_probe(ep, trust, true);
-                            }
+                                    };
+                                    self.trigger_remote_probe(ep, trust, true);
+                                }
+                            });
                         });
+                        ui.add_space(8.0);
+                        ui.separator();
                     });
                 }
             });
     }
 }
 
-fn truncate_mid(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len || max_len < 8 {
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars || max_chars < 4 {
         return s.to_string();
     }
-    let keep = (max_len - 3) / 2;
-    format!("{}...{}", &s[..keep], &s[s.len() - keep..])
+    let prefix: String = s.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
 }

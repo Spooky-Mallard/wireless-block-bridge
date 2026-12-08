@@ -1,9 +1,15 @@
 //! Precision Storage Console design tokens and reusable egui theme helpers
 //! matching `/design-system/tokens.json` and `/design-system/DESIGN_PATTERNS.md`.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
+    Stroke, TextStyle, Vec2,
+};
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0E, 0x11, 0x16);
 pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x12, 0x16, 0x1D);
@@ -25,15 +31,81 @@ pub const STATUS_SUCCESS: Color32 = Color32::from_rgb(0x3F, 0xB9, 0x50);
 pub const STATUS_WARNING: Color32 = Color32::from_rgb(0xF0, 0xB4, 0x29);
 pub const STATUS_DANGER: Color32 = Color32::from_rgb(0xF8, 0x51, 0x49);
 
-pub const SIDEBAR_WIDTH: f32 = 220.0;
-pub const GRID_GAP: f32 = 14.0;
-pub const CARD_PADDING: i8 = 16;
+pub const SIDEBAR_WIDTH: f32 = 240.0;
+pub const GRID_GAP: f32 = 16.0;
+pub const CARD_PADDING: i8 = 18;
 pub const CARD_RADIUS: u8 = 12;
 pub const CONTROL_RADIUS: u8 = 8;
+pub const CONTROL_HEIGHT: f32 = 34.0;
+
+fn load_first_existing_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let sans_candidates = vec![
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ];
+    if let Some(bytes) = load_first_existing_font(&sans_candidates) {
+        fonts
+            .font_data
+            .insert("system_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system_sans".to_owned());
+    }
+
+    let mut mono_candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        mono_candidates.push(
+            home.join(".local/share/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf"),
+        );
+        mono_candidates.push(
+            home.join(".local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"),
+        );
+    }
+    mono_candidates.push(PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"));
+
+    if let Some(bytes) = load_first_existing_font(&mono_candidates) {
+        fonts
+            .font_data
+            .insert("system_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system_mono".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
 
 pub fn apply_theme(ctx: &egui::Context) {
+    configure_fonts(ctx);
+
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
+
+    let mut text_styles: BTreeMap<TextStyle, FontId> = BTreeMap::new();
+    text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+    text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
+    text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+    text_styles.insert(TextStyle::Monospace, FontId::monospace(13.5));
+    text_styles.insert(TextStyle::Heading, FontId::proportional(23.0));
+    style.text_styles = text_styles;
 
     let v = &mut style.visuals;
     v.window_fill = BG_CANVAS;
@@ -73,8 +145,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x2F, 0x81, 0xF7, 90);
     v.selection.stroke = Stroke::new(1.0_f32, ACCENT_PRIMARY);
 
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(12.0, 10.0);
+    style.spacing.button_padding = Vec2::new(14.0, 7.0);
+    style.spacing.interact_size = Vec2::new(40.0, CONTROL_HEIGHT);
+    style.spacing.indent = 16.0;
     style.spacing.text_edit_width = 240.0;
 
     ctx.set_style(style);
@@ -101,27 +175,27 @@ pub fn elevated_frame() -> egui::Frame {
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::same(12))
 }
 
 pub fn title_text(text: &str) -> RichText {
-    RichText::new(text).size(20.0).strong().color(TEXT_PRIMARY)
+    RichText::new(text).size(23.0).strong().color(TEXT_PRIMARY)
 }
 
 pub fn subhead_text(text: &str) -> RichText {
-    RichText::new(text).size(15.0).strong().color(TEXT_PRIMARY)
+    RichText::new(text).size(16.0).strong().color(TEXT_PRIMARY)
 }
 
 pub fn body_text(text: &str) -> RichText {
-    RichText::new(text).size(13.0).color(TEXT_PRIMARY)
+    RichText::new(text).size(14.5).color(TEXT_PRIMARY)
 }
 
 pub fn secondary_text(text: &str) -> RichText {
-    RichText::new(text).size(12.5).color(TEXT_SECONDARY)
+    RichText::new(text).size(13.5).color(TEXT_SECONDARY)
 }
 
 pub fn caption_text(text: &str) -> RichText {
-    RichText::new(text).size(11.0).color(TEXT_MUTED)
+    RichText::new(text).size(11.5).strong().color(TEXT_MUTED)
 }
 
 pub fn mono_text(text: &str, size: f32, color: Color32) -> RichText {
@@ -131,27 +205,30 @@ pub fn mono_text(text: &str, size: f32, color: Color32) -> RichText {
 }
 
 pub fn primary_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(13.0).strong().color(Color32::WHITE))
+    egui::Button::new(RichText::new(label).size(13.5).strong().color(Color32::WHITE))
         .fill(ACCENT_COBALT)
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x58, 0xA6, 0xFF)))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
 pub fn danger_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(13.0).strong().color(STATUS_DANGER))
+    egui::Button::new(RichText::new(label).size(13.5).strong().color(STATUS_DANGER))
         .fill(Color32::from_rgba_unmultiplied(0xF8, 0x51, 0x49, 28))
         .stroke(Stroke::new(
             1.0_f32,
             Color32::from_rgba_unmultiplied(0xF8, 0x51, 0x49, 120),
         ))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
 pub fn subtle_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(13.0).color(TEXT_PRIMARY))
+    egui::Button::new(RichText::new(label).size(13.5).color(TEXT_PRIMARY))
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+        .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
 pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
@@ -161,19 +238,40 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(11, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 3.5, color);
-                ui.label(RichText::new(label).size(11.5).strong().color(color));
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
+                ui.label(RichText::new(label).size(12.0).strong().color(color));
             });
         });
 }
 
+pub fn metric_tile(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &str,
+    sub_label: Option<&str>,
+    color: Color32,
+) {
+    elevated_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(72.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(caption_text(title));
+            ui.label(mono_text(value, 22.0, color).strong());
+            if let Some(sub) = sub_label {
+                ui.label(mono_text(sub, 12.0, TEXT_SECONDARY));
+            }
+        });
+    });
+}
+
 pub fn throughput_bar(ui: &mut egui::Ui, value_mb_s: f64, scale_max_mb_s: f64, color: Color32) {
-    let desired = Vec2::new(ui.available_width().max(60.0), 8.0);
+    let desired = Vec2::new(ui.available_width().max(60.0), 9.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), BG_ELEVATED);
@@ -187,7 +285,6 @@ pub fn throughput_bar(ui: &mut egui::Ui, value_mb_s: f64, scale_max_mb_s: f64, c
 
 pub fn copy_to_clipboard(ctx: &egui::Context, text: &str) {
     ctx.copy_text(text.to_string());
-    // Also mirror to wl-copy / xclip so Wayland/X11 clipboards persist cleanly.
     let owned = text.to_string();
     std::thread::spawn(move || {
         use std::io::Write;
@@ -236,7 +333,6 @@ pub fn build_window_icon_rgba() -> egui::IconData {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
 
-            // Squircle mask (inset 3 px, corner radius 14 px)
             let pad = 3.0;
             let r = 14.0;
             let dx = (fx - s * 0.5).abs() - (s * 0.5 - pad - r);
@@ -252,21 +348,18 @@ pub fn build_window_icon_rgba() -> egui::IconData {
             let mut green = 28.0 * (1.0 - t) + 15.0 * t;
             let mut blue = 41.0 * (1.0 - t) + 23.0 * t;
 
-            // Subtle cyan radial glow near upper center
             let glow_d = ((fx - s * 0.5).hypot(fy - s * 0.35) / (s * 0.45)).clamp(0.0, 1.0);
             let glow = (1.0 - glow_d) * (1.0 - glow_d) * 0.25;
             red += 56.0 * glow;
             green += 189.0 * glow;
             blue += 248.0 * glow;
 
-            // Hairline cyan border
             if dist > -1.3 {
                 red = 56.0 * 0.65 + red * 0.35;
                 green = 189.0 * 0.65 + green * 0.35;
                 blue = 248.0 * 0.65 + blue * 0.35;
             }
 
-            // SSD chassis near bottom: x in [14..50], y in [38..51]
             let in_drive_box = (14.0..=50.0).contains(&fx) && (38.0..=51.0).contains(&fy);
             if in_drive_box {
                 let on_edge = fx <= 15.6 || fx >= 48.4 || fy <= 39.6 || fy >= 49.4;
@@ -279,7 +372,6 @@ pub fn build_window_icon_rgba() -> egui::IconData {
                     green = 46.0;
                     blue = 62.0;
                 }
-                // Green LED dot at (20, 44.5)
                 if (fx - 20.0).hypot(fy - 44.5) <= 2.1 {
                     red = 0x3F as f32;
                     green = 0xB9 as f32;
@@ -287,7 +379,6 @@ pub fn build_window_icon_rgba() -> egui::IconData {
                 }
             }
 
-            // Wireless signal arcs centered at (32, 35)
             let adx = fx - 32.0;
             let ady = 35.0 - fy;
             if ady > 0.0 && adx.abs() <= ady * 1.15 {
