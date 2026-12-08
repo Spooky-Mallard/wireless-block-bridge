@@ -117,7 +117,7 @@ struct NfsContext {
 impl NfsContext {
     fn new(store: Arc<dyn BlockStore>) -> Self {
         let info = store.info();
-        let img_name = info.sanitized_img_name();
+        let img_name = info.original_img_name();
         let info_text = format_info_txt(&info, &img_name);
         let uid = unsafe { libc::getuid() as u32 };
         let gid = unsafe { libc::getgid() as u32 };

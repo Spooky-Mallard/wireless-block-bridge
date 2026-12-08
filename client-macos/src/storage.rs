@@ -28,6 +28,33 @@ impl DriveInfo {
         self.total_blocks.saturating_mul(self.block_size as u64)
     }
 
+    pub fn display_dir_name(&self) -> String {
+        let mut clean: String = self
+            .label
+            .chars()
+            .map(|c| {
+                if c == '/' || c == ':' || c == '\0' || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        clean = clean.trim().to_string();
+        while clean.starts_with('.') {
+            clean.remove(0);
+        }
+        if clean.is_empty() {
+            format!("drive-{}", self.drive_id)
+        } else {
+            clean
+        }
+    }
+
+    pub fn original_img_name(&self) -> String {
+        format!("{}.img", self.display_dir_name())
+    }
+
     pub fn sanitized_img_name(&self) -> String {
         let clean: String = self
             .label

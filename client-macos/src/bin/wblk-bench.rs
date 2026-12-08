@@ -68,7 +68,7 @@ struct Cli {
     rand_1m_ops: usize,
 
     /// Sliding window size in blocks (1..=128)
-    #[arg(long = "window", default_value_t = 64)]
+    #[arg(long = "window", default_value_t = 32)]
     window: usize,
 
     /// Skip write benchmarks (safe read-only mode)

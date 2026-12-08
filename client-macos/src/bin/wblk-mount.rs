@@ -2,7 +2,9 @@
 //!
 //! Defaults to a pure-Rust RFC 1813 NFSv3 + MOUNTv3 loopback server mounted natively via
 //! `/sbin/mount_nfs` (zero kernel extensions, zero Recovery Mode reboot).
+//! Supports mounting a single `--drive-id` or `--all-drives` under their original drive names.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
@@ -18,7 +20,7 @@ use wblk_client::known_servers::KnownServers;
 use wblk_client::nfs::{mount_macos_nfs, unmount_macos_nfs, NfsLoopbackServer};
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{DEFAULT_PORT, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY};
-use wblk_client::storage::BlockStore;
+use wblk_client::storage::{BlockStore, DriveInfo};
 
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -62,11 +64,15 @@ struct Cli {
     #[arg(long = "drive-id", default_value_t = 0)]
     drive_id: u16,
 
+    /// Mount every exported drive in the server catalog under `<mountpoint>/<Original Name>`
+    #[arg(long = "all-drives")]
+    all_drives: bool,
+
     /// Connect, print the server's exported drive catalog, and exit
     #[arg(long = "list-drives")]
     list_drives: bool,
 
-    /// Local directory to mount the loopback volume on
+    /// Local directory to mount the loopback volume(s) on
     #[arg(long = "mountpoint", default_value = "/tmp/wblk-mnt")]
     mountpoint: PathBuf,
 
@@ -74,7 +80,7 @@ struct Cli {
     #[arg(long = "backend", value_enum, default_value_t = MountBackend::Nfs)]
     backend: MountBackend,
 
-    /// Loopback TCP port for NFSv3 server (0 = ephemeral)
+    /// Loopback TCP port for single-drive NFSv3 server (0 = ephemeral)
     #[arg(long = "port", default_value_t = 0)]
     port: u16,
 
@@ -91,8 +97,47 @@ struct Cli {
     no_prefetch: bool,
 
     /// Max blocks in flight per window (1..=128)
-    #[arg(long = "window", default_value_t = 128)]
+    #[arg(long = "window", default_value_t = 32)]
     window: usize,
+}
+
+struct MountedShare {
+    info: DriveInfo,
+    store: Arc<dyn BlockStore>,
+    nfs: NfsLoopbackServer,
+    mountpoint: PathBuf,
+    mounted: bool,
+}
+
+fn make_client_cfg(cli: &Cli, server_addr: SocketAddr, server_pubkey: Option<[u8; 32]>, drive_id: u16) -> ClientConfig {
+    let mut cfg = ClientConfig::new(server_addr);
+    cfg.desired_drive_id = drive_id;
+    cfg.server_pubkey = server_pubkey;
+    cfg.tofu = cli.tofu;
+    cfg.replace_key = cli.replace_key;
+    cfg.window_blocks = cli.window.clamp(1, 128);
+    cfg.force_read_only = cli.read_only;
+    if let Some(ref ks) = cli.known_servers {
+        cfg.known_servers_path = ks.clone();
+    }
+    cfg
+}
+
+fn wrap_store(client: Arc<WblkClient>, no_prefetch: bool) -> Arc<dyn BlockStore> {
+    if no_prefetch {
+        client
+    } else {
+        Arc::new(PrefetchBlockStore::new(client))
+    }
+}
+
+fn unique_dir_name(base: &str, used: &mut HashSet<String>, drive_id: u16) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let candidate = format!("{base} ({drive_id})");
+    used.insert(candidate.clone());
+    candidate
 }
 
 fn main() {
@@ -110,18 +155,9 @@ fn main() {
         })
     });
 
-    let mut cfg = ClientConfig::new(server_addr);
-    cfg.desired_drive_id = cli.drive_id;
-    cfg.server_pubkey = server_pubkey;
-    cfg.tofu = cli.tofu;
-    cfg.replace_key = cli.replace_key;
-    cfg.window_blocks = cli.window.clamp(1, 128);
-    cfg.force_read_only = cli.read_only;
-    if let Some(ks) = cli.known_servers {
-        cfg.known_servers_path = ks;
-    }
-
-    let client = match WblkClient::connect(cfg) {
+    let initial_drive = if cli.all_drives { 0 } else { cli.drive_id };
+    let first_cfg = make_client_cfg(&cli, server_addr, server_pubkey, initial_drive);
+    let first_client = match WblkClient::connect(first_cfg) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             eprintln!("Connection failed: {e}");
@@ -129,13 +165,13 @@ fn main() {
         }
     };
 
-    let info = client.info();
+    let first_info = first_client.info();
 
     if cli.list_drives {
         println!("=== Remote WBLK Exported Drives ({server_addr}) ===");
-        println!("Server PubKey : {}", info.server_pubkey_base64);
-        println!("Session FP    : {}", info.session_fingerprint);
-        for d in &info.catalog {
+        println!("Server PubKey : {}", first_info.server_pubkey_base64);
+        println!("Session FP    : {}", first_info.session_fingerprint);
+        for d in &first_info.catalog {
             let gib = (d.total_blocks as f64 * d.block_size as f64) / (1024.0 * 1024.0 * 1024.0);
             let mode = if (d.flags & DRIVE_FLAG_READ_ONLY) != 0 {
                 "RO"
@@ -151,131 +187,236 @@ fn main() {
         return;
     }
 
-    let store: Arc<dyn BlockStore> = if cli.no_prefetch {
-        client
-    } else {
-        Arc::new(PrefetchBlockStore::new(client))
-    };
+    if cli.all_drives && !matches!(cli.backend, MountBackend::Nfs) {
+        eprintln!("Error: --all-drives currently supports the default `--backend nfs` mode.");
+        process::exit(2);
+    }
 
-    let known_path = KnownServers::default_path();
+    if matches!(cli.backend, MountBackend::Fuse) {
+        #[cfg(feature = "fuse")]
+        {
+            let store = wrap_store(first_client, cli.no_prefetch);
+            println!("============================================================");
+            println!(" Wireless Block Bridge Client (wblk-mount / macFUSE)");
+            println!("============================================================");
+            println!(" Server       : {server_addr}");
+            println!(" Active Drive : id={} ({})", first_info.drive_id, first_info.label);
+            println!(" Mountpoint   : {}", cli.mountpoint.display());
+            println!("============================================================");
+            if let Err(e) =
+                wblk_client::fuse_backend::mount_fuse(store, &cli.mountpoint, first_info.read_only)
+            {
+                eprintln!("macFUSE mount error: {e}");
+                process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "fuse"))]
+        {
+            eprintln!(
+                "Error: macFUSE backend was not compiled. Rebuild with `--features fuse` or use `--backend nfs`."
+            );
+            process::exit(2);
+        }
+    }
+
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let known_path = cli
+        .known_servers
+        .clone()
+        .unwrap_or_else(KnownServers::default_path);
     println!("============================================================");
     println!(" Wireless Block Bridge Client (wblk-mount)");
     println!("============================================================");
     println!(" Server       : {server_addr}");
-    println!(" Pinned Key   : {}", info.server_pubkey_base64);
+    println!(" Pinned Key   : {}", first_info.server_pubkey_base64);
     println!(" Known Store  : {}", known_path.display());
-    println!(" Session FP   : {}", info.session_fingerprint);
     println!(
         " UDP Buffers  : rx={} KiB, tx={} KiB (maxsockbuf={} KiB)",
-        info.socket_bufs.rcvbuf_bytes / 1024,
-        info.socket_bufs.sndbuf_bytes / 1024,
-        info.socket_bufs.maxsockbuf_bytes / 1024
-    );
-    println!(
-        " Active Drive : id={} ({}) | {:.2} GiB | {} | ReadAhead={}",
-        info.drive_id,
-        info.label,
-        (info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
-        if info.read_only { "RO" } else { "RW" },
-        !cli.no_prefetch
+        first_info.socket_bufs.rcvbuf_bytes / 1024,
+        first_info.socket_bufs.sndbuf_bytes / 1024,
+        first_info.socket_bufs.maxsockbuf_bytes / 1024
     );
 
-    match cli.backend {
-        MountBackend::Fuse => {
-            #[cfg(feature = "fuse")]
-            {
-                println!(" Backend      : macFUSE ({})", cli.mountpoint.display());
-                println!("============================================================");
-                if let Err(e) =
-                    wblk_client::fuse_backend::mount_fuse(store, &cli.mountpoint, info.read_only)
-                {
-                    eprintln!("macFUSE mount error: {e}");
-                    process::exit(1);
-                }
-            }
-            #[cfg(not(feature = "fuse"))]
-            {
-                eprintln!(
-                    "Error: macFUSE backend was not compiled. Rebuild with `--features fuse` or use `--backend nfs`."
-                );
-                process::exit(2);
-            }
+    let mut shares: Vec<MountedShare> = Vec::new();
+    let mut used_names = HashSet::new();
+
+    if cli.all_drives {
+        if let Err(e) = std::fs::create_dir_all(&cli.mountpoint) {
+            eprintln!("Failed to create base mountpoint {}: {e}", cli.mountpoint.display());
+            process::exit(1);
         }
-        MountBackend::Nfs => {
-            let mut nfs = match NfsLoopbackServer::start(Arc::clone(&store), cli.port) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("Failed to start NFSv3 loopback server: {e}");
-                    process::exit(1);
-                }
-            };
-            let port = nfs.port();
-            let img_name = nfs.img_name().to_string();
-            let img_path = cli.mountpoint.join(&img_name);
 
-            println!(" Backend      : NFSv3 Loopback (127.0.0.1:{port})");
-            println!(" Exposed File : {}", img_path.display());
-            println!(" Raw Disk Tip : hdiutil attach -imagekey diskimage-class=CRawDiskImage \"{}\"", img_path.display());
+        let catalog = first_info.catalog.clone();
+        let mut first_opt = Some(first_client);
 
-            unsafe {
-                libc::signal(
-                    libc::SIGINT,
-                    handle_signal as *const () as libc::sighandler_t,
-                );
-                libc::signal(
-                    libc::SIGTERM,
-                    handle_signal as *const () as libc::sighandler_t,
-                );
-            }
-
-            let mut mounted = false;
-            if cli.no_auto_mount {
-                let ro_flag = if info.read_only { ",rdonly" } else { "" };
-                println!(
-                    " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=262144,wsize=131072,soft,timeo=50{ro_flag} 127.0.0.1:/ \"{}\"",
-                    cli.mountpoint.display()
-                );
+        for entry in catalog {
+            let client = if entry.drive_id == initial_drive {
+                first_opt.take().unwrap()
             } else {
-                match mount_macos_nfs(port, &cli.mountpoint, info.read_only) {
-                    Ok(()) => {
-                        mounted = true;
-                        println!(" Mounted At   : {}", cli.mountpoint.display());
-                    }
+                let mut cfg = make_client_cfg(&cli, server_addr, server_pubkey, entry.drive_id);
+                // Key is already verified/pinned from first handshake if --tofu was used.
+                cfg.tofu = false;
+                match WblkClient::connect(cfg) {
+                    Ok(c) => Arc::new(c),
                     Err(e) => {
-                        eprintln!("Auto-mount failed: {e}");
-                        nfs.stop();
+                        eprintln!("Failed to attach drive_id={} ({}): {e}", entry.drive_id, entry.label);
+                        cleanup_shares(&mut shares);
                         process::exit(1);
                     }
                 }
-            }
-            println!("============================================================");
-            println!("Press Ctrl+C to unmount and exit cleanly.");
+            };
 
-            while !GLOBAL_SHUTDOWN.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            let info = client.info();
+            let store = wrap_store(client, cli.no_prefetch);
+            let nfs = match NfsLoopbackServer::start(Arc::clone(&store), 0) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Failed to start NFSv3 server for drive {}: {e}", info.drive_id);
+                    cleanup_shares(&mut shares);
+                    process::exit(1);
+                }
+            };
+            let dir_name = unique_dir_name(&info.display_dir_name(), &mut used_names, info.drive_id);
+            let mp = cli.mountpoint.join(&dir_name);
+            let port = nfs.port();
+            let img_path = mp.join(nfs.img_name());
 
-            println!("\n[WBLK] Shutting down...");
-            if mounted {
-                if let Err(e) = unmount_macos_nfs(&cli.mountpoint) {
-                    eprintln!("[WBLK] Unmount warning: {e}");
-                } else {
-                    println!("[WBLK] Unmounted {}", cli.mountpoint.display());
+            let mounted = if cli.no_auto_mount {
+                false
+            } else {
+                match mount_macos_nfs(port, &mp, info.read_only) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("Auto-mount failed at {}: {e}", mp.display());
+                        let mut failed_nfs = nfs;
+                        failed_nfs.stop();
+                        cleanup_shares(&mut shares);
+                        process::exit(1);
+                    }
+                }
+            };
+
+            println!(
+                " Drive {:>2}     : {} | {:.2} GiB | {} | 127.0.0.1:{port} -> {}",
+                info.drive_id,
+                info.label,
+                (info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
+                if info.read_only { "RO" } else { "RW" },
+                mp.display()
+            );
+            println!("   Image      : {}", img_path.display());
+
+            shares.push(MountedShare {
+                info,
+                store,
+                nfs,
+                mountpoint: mp,
+                mounted,
+            });
+        }
+    } else {
+        let store = wrap_store(first_client, cli.no_prefetch);
+        let nfs = match NfsLoopbackServer::start(Arc::clone(&store), cli.port) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to start NFSv3 loopback server: {e}");
+                process::exit(1);
+            }
+        };
+        let port = nfs.port();
+        let img_path = cli.mountpoint.join(nfs.img_name());
+
+        let mounted = if cli.no_auto_mount {
+            let ro_flag = if first_info.read_only { ",rdonly" } else { "" };
+            println!(
+                " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=262144,wsize=131072,soft,timeo=50{ro_flag} 127.0.0.1:/ \"{}\"",
+                cli.mountpoint.display()
+            );
+            false
+        } else {
+            match mount_macos_nfs(port, &cli.mountpoint, first_info.read_only) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("Auto-mount failed: {e}");
+                    let mut failed_nfs = nfs;
+                    failed_nfs.stop();
+                    process::exit(1);
                 }
             }
-            nfs.stop();
+        };
 
-            let stats = store.stats();
-            println!(
-                "[WBLK] Stats: read={} MiB, write={} MiB, nacks_sent={}, retransmits={}, rekeys={}, auth_fail={}, replays={}",
-                stats.bytes_read / (1024 * 1024),
-                stats.bytes_written / (1024 * 1024),
-                stats.nacks_sent,
-                stats.retransmits_sent,
-                stats.rekeys,
-                stats.auth_failures,
-                stats.replays_dropped
-            );
+        println!(
+            " Active Drive : id={} ({}) | {:.2} GiB | {} | ReadAhead={}",
+            first_info.drive_id,
+            first_info.label,
+            (first_info.total_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
+            if first_info.read_only { "RO" } else { "RW" },
+            !cli.no_prefetch
+        );
+        println!(" Backend      : NFSv3 Loopback (127.0.0.1:{port})");
+        println!(" Exposed File : {}", img_path.display());
+        println!(
+            " Raw Disk Tip : hdiutil attach -imagekey diskimage-class=CRawDiskImage \"{}\"",
+            img_path.display()
+        );
+        if mounted {
+            println!(" Mounted At   : {}", cli.mountpoint.display());
         }
+
+        shares.push(MountedShare {
+            info: first_info,
+            store,
+            nfs,
+            mountpoint: cli.mountpoint.clone(),
+            mounted,
+        });
+    }
+
+    println!("============================================================");
+    println!("Press Ctrl+C to unmount and exit cleanly.");
+
+    while !GLOBAL_SHUTDOWN.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    println!("\n[WBLK] Shutting down...");
+    cleanup_shares(&mut shares);
+}
+
+fn cleanup_shares(shares: &mut Vec<MountedShare>) {
+    for share in shares.iter_mut() {
+        if share.mounted {
+            if let Err(e) = unmount_macos_nfs(&share.mountpoint) {
+                eprintln!("[WBLK] Unmount warning ({}): {e}", share.mountpoint.display());
+            } else {
+                println!("[WBLK] Unmounted {}", share.mountpoint.display());
+            }
+            share.mounted = false;
+        }
+        share.nfs.stop();
+        let stats = share.store.stats();
+        println!(
+            "[WBLK] Drive {} ({}) stats: read={} MiB, write={} MiB, nacks_sent={}, retx={}, rekeys={}, auth_fail={}, replays={}",
+            share.info.drive_id,
+            share.info.label,
+            stats.bytes_read / (1024 * 1024),
+            stats.bytes_written / (1024 * 1024),
+            stats.nacks_sent,
+            stats.retransmits_sent,
+            stats.rekeys,
+            stats.auth_failures,
+            stats.replays_dropped
+        );
     }
 }

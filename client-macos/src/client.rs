@@ -21,6 +21,7 @@ use crate::storage::{BlockStore, ClientError, ClientStats, DriveInfo};
 use crate::window::{ChunkInsertResult, ReadWindow};
 
 const MAX_WRITE_BATCH_BLOCKS: usize = 64;
+const DEFAULT_CLIENT_WINDOW_BLOCKS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -47,7 +48,7 @@ impl ClientConfig {
             tofu: false,
             replace_key: false,
             known_servers_path: KnownServers::default_path(),
-            window_blocks: MAX_WINDOW_BLOCKS,
+            window_blocks: DEFAULT_CLIENT_WINDOW_BLOCKS,
             nack_timer: Duration::from_millis(2),
             rekey_after_silence: Duration::from_millis(500),
             io_timeout: Duration::from_secs(5),
@@ -67,6 +68,7 @@ struct ClientInner {
     read_window: ReadWindow,
     rx_buf: [u8; 2048],
     tx_buf: [u8; MAX_UDP_PAYLOAD],
+    srtt: Duration,
     stats: ClientStats,
 }
 
@@ -99,7 +101,7 @@ impl WblkClient {
         };
 
         let socket = WblkUdpSocket::connect(config.server_addr)?;
-        let (session, body, verified_pk) = perform_handshake(
+        let (session, body, verified_pk, hs_rtt) = perform_handshake(
             &socket,
             config.desired_drive_id,
             expected_pk.as_ref(),
@@ -113,6 +115,7 @@ impl WblkClient {
         let drive_info = build_drive_info(&body, &session, &verified_pk, &socket, &config);
         let read_window = ReadWindow::new(config.nack_timer);
         let info_snapshot = drive_info.clone();
+        let srtt = hs_rtt.clamp(Duration::from_millis(1), Duration::from_millis(100));
 
         Ok(Self {
             inner: Mutex::new(ClientInner {
@@ -125,6 +128,7 @@ impl WblkClient {
                 read_window,
                 rx_buf: [0u8; 2048],
                 tx_buf: [0u8; MAX_UDP_PAYLOAD],
+                srtt,
                 stats: ClientStats::default(),
             }),
             info_snapshot,
@@ -221,7 +225,7 @@ impl BlockStore for WblkClient {
 
 impl ClientInner {
     fn rekey(&mut self) -> Result<(), ClientError> {
-        let (session, body, verified_pk) = perform_handshake(
+        let (session, body, verified_pk, hs_rtt) = perform_handshake(
             &self.socket,
             self.drive_info.drive_id,
             Some(&self.pinned_pubkey),
@@ -235,6 +239,7 @@ impl ClientInner {
             &self.config,
         );
         self.session = session;
+        self.srtt = hs_rtt.clamp(Duration::from_millis(1), Duration::from_millis(100));
         self.stats.rekeys += 1;
         Ok(())
     }
@@ -332,6 +337,7 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_req_retry = op_start;
         let mut rekeyed_for_silence = false;
+        let mut nacks_in_window = 0u32;
 
         loop {
             let mut gap_seen = false;
@@ -349,6 +355,7 @@ impl ClientInner {
                                 hdr.lba,
                                 hdr.chunk_idx,
                                 pt,
+                                now,
                             ) {
                                 ChunkInsertResult::Inserted { gap_detected, .. } => {
                                     self.stats.chunks_received += 1;
@@ -371,6 +378,12 @@ impl ClientInner {
             }
 
             if self.read_window.is_complete() {
+                if nacks_in_window == 0 {
+                    let sample = op_start
+                        .elapsed()
+                        .clamp(Duration::from_millis(1), Duration::from_millis(100));
+                    self.srtt = (self.srtt * 7 + sample) / 8;
+                }
                 self.read_window.copy_into(out);
                 self.stats.blocks_read += count as u64;
                 self.stats.bytes_read += (count * BLOCK_SIZE) as u64;
@@ -398,23 +411,34 @@ impl ClientInner {
                 }
             }
 
-            if gap_seen && self.read_window.can_send_gap_nack(now) {
-                if let Some(bm) = self.read_window.build_nack_bitmap(true) {
+            let initial_req_rto = (self.srtt * 2)
+                .max(self.config.nack_timer * 2)
+                .max(Duration::from_millis(6));
+            let retransmit_cooldown = (self.srtt * 3 / 2).max(self.config.nack_timer * 2);
+
+            if self.read_window.received_chunks() == 0 {
+                if now.duration_since(last_req_retry) >= initial_req_rto {
                     self.maybe_proactive_rekey()?;
-                    self.send_nack_bitmap(base_seq, base_lba, &bm)?;
-                    self.read_window.mark_nack_sent(now);
-                }
-            } else if self.read_window.timer_due(now, op_start) {
-                self.maybe_proactive_rekey()?;
-                if self.read_window.received_chunks() == 0
-                    && now.duration_since(last_req_retry) >= self.config.nack_timer * 2
-                {
                     self.send_read_req(base_seq, base_lba, count as u16)?;
                     last_req_retry = now;
-                    self.read_window.mark_nack_sent(now);
-                } else if let Some(bm) = self.read_window.build_nack_bitmap(false) {
+                }
+            } else if gap_seen {
+                if let Some(bm) =
+                    self.read_window
+                        .build_nack_bitmap(true, now, retransmit_cooldown)
+                {
+                    self.maybe_proactive_rekey()?;
                     self.send_nack_bitmap(base_seq, base_lba, &bm)?;
-                    self.read_window.mark_nack_sent(now);
+                    nacks_in_window += 1;
+                }
+            } else if self.read_window.idle_timer_due(now) {
+                if let Some(bm) =
+                    self.read_window
+                        .build_nack_bitmap(false, now, retransmit_cooldown)
+                {
+                    self.maybe_proactive_rekey()?;
+                    self.send_nack_bitmap(base_seq, base_lba, &bm)?;
+                    nacks_in_window += 1;
                 }
             }
 
@@ -453,7 +477,9 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_retry = op_start;
         let mut rekeyed_for_silence = false;
-        let retry_interval = (self.config.nack_timer * 2).max(Duration::from_millis(4));
+        let retry_interval = (self.srtt * 2)
+            .max(self.config.nack_timer * 2)
+            .max(Duration::from_millis(8));
 
         loop {
             while let Some(n) = self.socket.try_recv(&mut self.rx_buf)? {
@@ -600,20 +626,22 @@ fn perform_handshake(
     desired_drive_id: u16,
     expected_pk: Option<&[u8; 32]>,
     io_timeout: Duration,
-) -> Result<(SessionCrypto, HandshakeBody, [u8; 32]), ClientError> {
+) -> Result<(SessionCrypto, HandshakeBody, [u8; 32], Duration), ClientError> {
     let deadline = Instant::now() + io_timeout;
     let mut rx_buf = [0u8; 2048];
     let retry_step = Duration::from_millis(250);
 
     loop {
+        let attempt_start = Instant::now();
         let (pending, init_pkt) = ClientHandshakePending::start(desired_drive_id)?;
         socket.send(&init_pkt)?;
 
-        let attempt_end = (Instant::now() + retry_step).min(deadline);
+        let attempt_end = (attempt_start + retry_step).min(deadline);
         loop {
             while let Some(n) = socket.try_recv(&mut rx_buf)? {
+                let rtt = attempt_start.elapsed();
                 match pending.finish(&rx_buf[..n], expected_pk) {
-                    Ok(res) => return Ok(res),
+                    Ok((sess, body, pk)) => return Ok((sess, body, pk, rtt)),
                     Err(e) => {
                         // Fail immediately on cryptographic identity mismatch or invalid signature.
                         match e {

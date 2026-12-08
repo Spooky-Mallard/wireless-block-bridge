@@ -70,17 +70,23 @@ sudo sysctl -w kern.ipc.maxsockbuf=16777216
      --verify
    ```
 
-4. **Mount a remote drive in userspace (no kext / no reboot):**
+4. **Mount a remote drive (or all exported drives) in userspace (no kext / no reboot):**
    ```bash
+   # Mount a single drive
    ./target/release/wblk-mount \
      --server 192.168.100.118:9876 \
-     --server-pubkey '<BASE64_PUBKEY>' \
      --drive-id 0 \
      --mountpoint ~/mnt/wblk
+
+   # Or mount ALL exported drives in RW mode under their original names
+   ./target/release/wblk-mount \
+     --server 192.168.100.118:9876 \
+     --all-drives \
+     --mountpoint ~/mnt/wblk
    ```
-   Once mounted, `<drive_label>.img` appears inside `~/mnt/wblk/`. You can read/write it directly, stream files from it, or attach it as a raw macOS disk device via `hdiutil`:
+   Once mounted, `<Drive Label>.img` appears inside `~/mnt/wblk/` (or `~/mnt/wblk/<Drive Label>/<Drive Label>.img` with `--all-drives`). You can read/write it directly, stream files from it, or attach it as a raw macOS disk device via `hdiutil`:
    ```bash
-   hdiutil attach -imagekey diskimage-class=CRawDiskImage -readonly ~/mnt/wblk/<drive_label>.img
+   hdiutil attach -imagekey diskimage-class=CRawDiskImage "~/mnt/wblk/<Drive Label>.img"
    ```
    Press `Ctrl+C` in `wblk-mount` to unmount cleanly and shut down.
 
