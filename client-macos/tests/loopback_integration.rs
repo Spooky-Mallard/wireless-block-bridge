@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wblk_client::client::{ClientConfig, WblkClient};
 use wblk_client::crypto::{
     encode_pubkey_base64, server_process_handshake, ClientHandshakePending, CryptoError,
-    MockServerIdentity, OpenError, SessionCrypto,
+    MockServerIdentity, OpenError, PersistentIdentityKey, SessionCrypto,
 };
 use wblk_client::known_servers::{KnownServers, PinError};
 use wblk_client::nfs::{NfsLoopbackServer, XdrEnc};
@@ -821,4 +821,21 @@ fn nfsv3_loopback_rpc_mount_read_write_roundtrip() {
 
     nfs.stop();
     let _ = std::fs::remove_file(&ks_path);
+}
+
+#[test]
+fn persistent_identity_key_roundtrip() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_known_path("id-dir");
+    let key_path = dir.join("server_ed25519.key");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let k1 = PersistentIdentityKey::load_or_generate(&key_path).unwrap();
+    let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let k2 = PersistentIdentityKey::load_or_generate(&key_path).unwrap();
+    assert_eq!(k1.public_key_bytes(), k2.public_key_bytes());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,6 +2,7 @@ import Foundation
 
 enum AppTab: String, CaseIterable, Identifiable {
     case drives = "Drives"
+    case host = "Host Server"
     case benchmark = "Benchmark"
     case security = "Security & Trust"
     case logs = "Activity & Logs"
@@ -11,11 +12,28 @@ enum AppTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .drives: return "externaldrive.connected.to.line.below"
+        case .host: return "server.rack"
         case .benchmark: return "gauge.with.dots.needle.67percent"
         case .security: return "lock.shield"
         case .logs: return "terminal"
         }
     }
+}
+
+enum SetupRole: String, CaseIterable, Identifiable {
+    case client = "Connect as Client"
+    case host = "Host This Mac"
+    var id: String { rawValue }
+}
+
+struct HostMetrics {
+    var sessions: Int = 0
+    var txMBps: Double = 0
+    var rxMBps: Double = 0
+    var readBlocks: UInt64 = 0
+    var writeBlocks: UInt64 = 0
+    var nacks: UInt64 = 0
+    var authFailures: UInt64 = 0
 }
 
 enum DriveMountStatus: Equatable {

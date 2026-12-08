@@ -29,17 +29,37 @@ final class WblkController: ObservableObject {
     @Published var benchPrefetch: Bool = true
     @Published var benchResults: [BenchPhaseResult] = []
 
+    @Published var showSetupWizard: Bool = false
+    @Published var isHosting: Bool = false
+    @Published var hostBindPort: String = "9876"
+    @Published var hostLanIP: String = ""
+    @Published var hostUseCustomDevice: Bool = false
+    @Published var hostImagePath: String = (NSHomeDirectory() as NSString).appendingPathComponent("wblk-share.img")
+    @Published var hostImageSizeMB: Int = 1024
+    @Published var hostCustomDevice: String = ""
+    @Published var hostReadOnly: Bool = false
+    @Published var hostPubkey: String = ""
+    @Published var hostMetrics: HostMetrics = HostMetrics()
+
     @Published var logs: [LogEntry] = []
 
     private var mountProcesses: [Int: Process] = [:]
     private var mountingDriveIds: Set<Int> = []
     private var benchmarkProcess: Process?
+    private var hostProcess: Process?
 
     init() {
         loadKnownServers()
+        loadHostIdentity()
+        detectLanIP()
         Task {
             await refreshSystemMounts()
-            if !knownServers.isEmpty {
+            if knownServers.isEmpty {
+                showSetupWizard = true
+            } else {
+                if let first = knownServers.first {
+                    serverAddress = first.endpoint
+                }
                 await scanDrives()
             }
         }
@@ -526,6 +546,12 @@ final class WblkController: ObservableObject {
     }
 
     func cleanupManagedMountsSync() {
+        if let hp = hostProcess, hp.isRunning {
+            hp.interrupt()
+            hp.waitUntilExit()
+        }
+        hostProcess = nil
+
         let snapshot = Self.inspectSystemMounts()
         for (driveId, proc) in mountProcesses {
             if let drive = drives.first(where: { $0.id == driveId }) {
@@ -540,6 +566,212 @@ final class WblkController: ObservableObject {
             }
         }
         mountProcesses.removeAll()
+    }
+
+    // MARK: - Setup Wizard & Host Server
+
+    func openSetupWizard() {
+        loadHostIdentity()
+        detectLanIP()
+        showSetupWizard = true
+    }
+
+    func testAndInitializeClient(
+        endpoint: String,
+        explicitPubkey: String,
+        useTofu: Bool
+    ) async -> (Bool, String) {
+        let cleanAddr = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = explicitPubkey.trimmingCharacters(in: .whitespacesAndNewlines)
+        serverAddress = cleanAddr
+        serverPubkeyInput = cleanKey
+        tofuEnabled = useTofu
+
+        guard let benchBin = findBinary("wblk-bench") else {
+            return (false, "Could not locate wblk-bench binary.")
+        }
+
+        var args = ["--server", cleanAddr, "--list-drives"]
+        if !cleanKey.isEmpty {
+            args.append(contentsOf: ["--server-pubkey", cleanKey])
+        } else if useTofu {
+            args.append("--tofu")
+        }
+
+        log(.info, source: "setup", "Testing 1-RTT X25519+Ed25519 handshake with \(cleanAddr)...")
+        let res = await Task.detached(priority: .userInitiated) {
+            Self.runSimpleCommand(executable: benchBin, arguments: args)
+        }.value
+
+        if res.exitCode != 0 {
+            let err = (res.stderr.isEmpty ? res.stdout : res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+            log(.err, source: "setup", err)
+            return (false, err)
+        }
+
+        parseCatalogOutput(res.stdout)
+        isConnected = true
+        loadKnownServers()
+        await refreshSystemMounts()
+        let rttStr = lastHandshakeMs.map { String(format: "%.1f ms", $0) } ?? "OK"
+        let msg = "Verified & pinned! Found \(drives.count) drive(s) (RTT \(rttStr))."
+        log(.ok, source: "setup", msg)
+        return (true, msg)
+    }
+
+    func detectLanIP() {
+        Task.detached(priority: .utility) {
+            for iface in ["en0", "en1", "en2"] {
+                let res = Self.runSimpleCommand(
+                    executable: URL(fileURLWithPath: "/usr/sbin/ipconfig"),
+                    arguments: ["getifaddr", iface]
+                )
+                let ip = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if res.exitCode == 0 && !ip.isEmpty {
+                    await MainActor.run { self.hostLanIP = ip }
+                    return
+                }
+            }
+        }
+    }
+
+    func loadHostIdentity() {
+        guard let srvBin = findBinary("wblk-server-mac") else { return }
+        Task.detached(priority: .utility) {
+            let res = Self.runSimpleCommand(executable: srvBin, arguments: ["--print-pubkey"])
+            guard res.exitCode == 0 else { return }
+            for line in res.stdout.components(separatedBy: .newlines) {
+                if line.hasPrefix("Pin PubKey") {
+                    let key = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+                    if !key.isEmpty {
+                        await MainActor.run { self.hostPubkey = key }
+                    }
+                }
+            }
+        }
+    }
+
+    func listExternalMacDisks() async {
+        guard let srvBin = findBinary("wblk-server-mac") else { return }
+        let res = await Task.detached(priority: .userInitiated) {
+            Self.runSimpleCommand(executable: srvBin, arguments: ["--list-local-drives"])
+        }.value
+        for line in res.stdout.components(separatedBy: .newlines) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            log(.info, source: "host-disks", line)
+        }
+        selectedTab = .logs
+    }
+
+    func startHostServer() {
+        guard !isHosting else { return }
+        guard let srvBin = findBinary("wblk-server-mac") else {
+            log(.err, source: "host", "Could not locate wblk-server-mac binary.")
+            return
+        }
+
+        let port = hostBindPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bindArg = "0.0.0.0:\(port.isEmpty ? "9876" : port)"
+        var args = ["--bind", bindArg, "--metrics-interval-ms", "2000"]
+
+        if hostUseCustomDevice {
+            let dev = hostCustomDevice.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !dev.isEmpty else {
+                log(.err, source: "host", "Enter an unmounted external disk path (e.g. /dev/rdisk4).")
+                return
+            }
+            args.append(contentsOf: ["--device", dev])
+        } else {
+            let img = hostImagePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !img.isEmpty else {
+                log(.err, source: "host", "Enter a path for the sparse raw disk image.")
+                return
+            }
+            args.append(contentsOf: ["--test-image", img, "--test-image-size-mb", String(hostImageSizeMB)])
+        }
+
+        if hostReadOnly {
+            args.append("--read-only")
+        }
+
+        let proc = Process()
+        proc.executableURL = srvBin
+        proc.arguments = args
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        hostProcess = proc
+        hostMetrics = HostMetrics()
+
+        var lineBuf = ""
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                lineBuf += chunk
+                while let nl = lineBuf.firstIndex(of: "\n") {
+                    let line = String(lineBuf[..<nl])
+                    lineBuf = String(lineBuf[lineBuf.index(after: nl)...])
+                    self.handleHostLine(line)
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            Task { @MainActor [weak self] in
+                self?.isHosting = false
+                self?.hostProcess = nil
+                self?.log(p.terminationStatus == 0 ? .info : .warn, source: "host", "macOS WBLK server stopped (exit \(p.terminationStatus))")
+            }
+        }
+
+        do {
+            try proc.run()
+            isHosting = true
+            log(.ok, source: "host", "Started macOS WBLK host server on \(bindArg)")
+        } catch {
+            hostProcess = nil
+            isHosting = false
+            log(.err, source: "host", "Failed to start macOS server: \(error.localizedDescription)")
+        }
+    }
+
+    func stopHostServer() {
+        if let p = hostProcess, p.isRunning {
+            p.interrupt()
+        }
+    }
+
+    private func handleHostLine(_ raw: String) {
+        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+
+        if line.hasPrefix("Pin PubKey") {
+            let key = line.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { hostPubkey = key }
+        } else if line.hasPrefix("[METRICS]") {
+            var m = hostMetrics
+            for token in line.dropFirst("[METRICS]".count).split(separator: " ") {
+                let kv = token.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2 else { continue }
+                let k = kv[0], v = String(kv[1])
+                switch k {
+                case "sessions": m.sessions = Int(v) ?? m.sessions
+                case "tx_mbs": m.txMBps = Double(v) ?? m.txMBps
+                case "rx_mbs": m.rxMBps = Double(v) ?? m.rxMBps
+                case "read_blks": m.readBlocks = UInt64(v) ?? m.readBlocks
+                case "write_blks": m.writeBlocks = UInt64(v) ?? m.writeBlocks
+                case "nacks": m.nacks = UInt64(v) ?? m.nacks
+                case "auth_fail": m.authFailures = UInt64(v) ?? m.authFailures
+                default: break
+                }
+            }
+            hostMetrics = m
+            return
+        }
+        log(.info, source: "host", line)
     }
 
     // MARK: - Benchmark Runner

@@ -28,9 +28,11 @@ cp "$SWIFT_BIN" "$APP_DIR/Contents/MacOS/WblkApp"
 cp "$ICON_PATH" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$CLIENT_DIR/target/release/wblk-bench" "$APP_DIR/Contents/Resources/bin/wblk-bench"
 cp "$CLIENT_DIR/target/release/wblk-mount" "$APP_DIR/Contents/Resources/bin/wblk-mount"
+cp "$CLIENT_DIR/target/release/wblk-server-mac" "$APP_DIR/Contents/Resources/bin/wblk-server-mac"
 chmod +x "$APP_DIR/Contents/MacOS/WblkApp" \
          "$APP_DIR/Contents/Resources/bin/wblk-bench" \
-         "$APP_DIR/Contents/Resources/bin/wblk-mount"
+         "$APP_DIR/Contents/Resources/bin/wblk-mount" \
+         "$APP_DIR/Contents/Resources/bin/wblk-server-mac"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

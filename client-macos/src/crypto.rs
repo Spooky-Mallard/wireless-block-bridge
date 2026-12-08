@@ -2,6 +2,10 @@
 //! per-packet AES-256-GCM AEAD framing, and 256-packet sliding anti-replay window.
 
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -37,6 +41,7 @@ impl KeyType for HkdfLen {
 
 #[derive(Debug)]
 pub enum CryptoError {
+    Io(std::io::Error),
     RingUnspecified,
     Protocol(ProtocolError),
     InvalidSignature,
@@ -54,6 +59,7 @@ pub enum CryptoError {
 impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::RingUnspecified => write!(f, "cryptographic primitive failed"),
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::InvalidSignature => write!(f, "Ed25519 handshake signature verification failed"),
@@ -74,9 +80,108 @@ impl fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
+impl From<std::io::Error> for CryptoError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
 impl From<ProtocolError> for CryptoError {
     fn from(e: ProtocolError) -> Self {
         Self::Protocol(e)
+    }
+}
+
+/// Persistent Ed25519 server identity keypair stored as a 32-byte seed (`0600`).
+pub struct PersistentIdentityKey {
+    keypair: Ed25519KeyPair,
+    path: PathBuf,
+}
+
+impl PersistentIdentityKey {
+    pub fn default_path() -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        home.join(".config").join("wblk").join("server_ed25519.key")
+    }
+
+    pub fn load_or_generate(path: &Path) -> Result<Self, CryptoError> {
+        if path.exists() {
+            let mut file = OpenOptions::new().read(true).open(path)?;
+            let mut seed = [0u8; 32];
+            file.read_exact(&mut seed)?;
+            if let Ok(meta) = fs::metadata(path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+                }
+            }
+            let keypair = Ed25519KeyPair::from_seed_unchecked(&seed)
+                .map_err(|_| CryptoError::RingUnspecified)?;
+            return Ok(Self {
+                keypair,
+                path: path.to_path_buf(),
+            });
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+        }
+
+        let rng = SystemRandom::new();
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed).map_err(|_| CryptoError::RingUnspecified)?;
+        let keypair =
+            Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| CryptoError::RingUnspecified)?;
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(&seed)?;
+        file.sync_all()?;
+
+        Ok(Self {
+            keypair,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(self.keypair.public_key().as_ref());
+        pk
+    }
+
+    pub fn public_key_base64(&self) -> String {
+        encode_pubkey_base64(&self.public_key_bytes())
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        let sig = self.keypair.sign(msg);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(sig.as_ref());
+        out
+    }
+
+    pub fn process_handshake(
+        &self,
+        init_packet: &[u8],
+        active_drive_id: u16,
+        body: &HandshakeBody,
+    ) -> Result<(Vec<u8>, SessionCrypto), CryptoError> {
+        server_process_handshake_with_keypair(init_packet, &self.keypair, active_drive_id, body)
     }
 }
 
@@ -562,6 +667,15 @@ pub fn server_process_handshake(
     active_drive_id: u16,
     body: &HandshakeBody,
 ) -> Result<(Vec<u8>, SessionCrypto), CryptoError> {
+    server_process_handshake_with_keypair(init_packet, &identity.keypair, active_drive_id, body)
+}
+
+pub fn server_process_handshake_with_keypair(
+    init_packet: &[u8],
+    keypair: &Ed25519KeyPair,
+    active_drive_id: u16,
+    body: &HandshakeBody,
+) -> Result<(Vec<u8>, SessionCrypto), CryptoError> {
     if init_packet.len() != HANDSHAKE_INIT_SIZE {
         return Err(CryptoError::InvalidHandshakePacket);
     }
@@ -591,8 +705,11 @@ pub fn server_process_handshake(
     })
     .map_err(|_| CryptoError::LowOrderSharedSecret)??;
 
-    let server_id_pk = identity.public_key_bytes();
-    let sig = identity.sign(&transcript);
+    let mut server_id_pk = [0u8; 32];
+    server_id_pk.copy_from_slice(keypair.public_key().as_ref());
+    let sig_raw = keypair.sign(&transcript);
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(sig_raw.as_ref());
 
     let body_plain = body.encode()?;
     let resp_len = HANDSHAKE_RESP_AAD_SIZE + body_plain.len() + GCM_TAG_SIZE;

@@ -31,9 +31,21 @@ struct WblkApp: App {
                 .onAppear {
                     appDelegate.controller = controller
                 }
+                .sheet(isPresented: $controller.showSetupWizard) {
+                    SetupWizardView()
+                        .environmentObject(controller)
+                }
         }
         .defaultSize(width: 1120, height: 720)
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Setup Connection / Host...") {
+                    controller.openSetupWizard()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+            }
+        }
 
         MenuBarExtra("Wireless Block Bridge", systemImage: "externaldrive.connected.to.line.below") {
             MenuBarContent(openWindow: openWindow)
@@ -99,6 +111,10 @@ private struct MainShellView: View {
                                     .padding(.vertical, 2)
                                     .background(WblkTheme.statusSuccess.opacity(0.16))
                                     .clipShape(Capsule())
+                            } else if tab == .host && controller.isHosting {
+                                Circle()
+                                    .fill(WblkTheme.statusSuccess)
+                                    .frame(width: 7, height: 7)
                             }
                         }
                         .padding(.horizontal, 12)
@@ -116,23 +132,35 @@ private struct MainShellView: View {
 
                 Spacer()
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(controller.isConnected ? "ONLINE" : "OFFLINE")
-                        .font(WblkTheme.mono(10, weight: .bold))
-                        .foregroundStyle(controller.isConnected ? WblkTheme.statusSuccess : WblkTheme.textMuted)
-                    Text(controller.serverAddress)
-                        .font(WblkTheme.mono(11))
-                        .foregroundStyle(WblkTheme.textSecondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        controller.openSetupWizard()
+                    } label: {
+                        Label("Setup Connection...", systemImage: "wand.and.stars")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(controller.isHosting ? "HOSTING + CLIENT" : (controller.isConnected ? "CLIENT ONLINE" : "CLIENT OFFLINE"))
+                            .font(WblkTheme.mono(10, weight: .bold))
+                            .foregroundStyle((controller.isConnected || controller.isHosting) ? WblkTheme.statusSuccess : WblkTheme.textMuted)
+                        Text(controller.serverAddress)
+                            .font(WblkTheme.mono(11))
+                            .foregroundStyle(WblkTheme.textSecondary)
+                    }
                 }
-                .padding(14)
+                .padding(12)
             }
-            .frame(minWidth: 210, idealWidth: 220, maxWidth: 240)
+            .frame(minWidth: 210, idealWidth: 224, maxWidth: 240)
             .background(WblkTheme.bgSidebar)
         } detail: {
             Group {
                 switch controller.selectedTab {
                 case .drives:
                     DrivesView()
+                case .host:
+                    HostView()
                 case .benchmark:
                     BenchmarkView()
                 case .security:
@@ -171,6 +199,11 @@ private struct MenuBarContent: View {
             Divider()
         }
 
+        Button("Setup Connection...") {
+            controller.openSetupWizard()
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
         Button("Scan Drives") {
             Task { await controller.scanDrives() }
         }

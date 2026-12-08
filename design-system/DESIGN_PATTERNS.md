@@ -37,17 +37,28 @@ WBLK interfaces use a dark-first obsidian/graphite surface hierarchy designed to
 ## 2. Application Shell & Navigation
 
 - **Minimum Window Size:** `960 × 620 px` (`220 px` persistent left sidebar + flexible detail canvas).
-- **Sidebar Tabs (4):**
-  1. **Drives** (`externaldrive.connected.to.line.below` / `drive-harddisk-symbolic`) — Connection bar, drive catalog grid, per-drive RO/RW & mount controls.
-  2. **Benchmark** (`gauge.with.dots.needle.67percent` / `speedometer`) — Direct encrypted UDP throughput & RTT percentile analyzer (`wblk-bench`).
-  3. **Security & Trust** (`lock.shield` / `security-high-symbolic`) — Cipher summary, active Ed25519 pubkey, session fingerprint, and `~/.config/wblk/known_servers` management.
-  4. **Activity & Logs** (`terminal` / `utilities-terminal-symbolic`) — Live monospace subprocess & protocol event stream.
+- **Sidebar Tabs (5):**
+  1. **Drives** (`externaldrive.connected.to.line.below` / `drive-harddisk-symbolic`) — Remote client connection bar, exported drive grid, per-drive RO/RW & mount controls.
+  2. **Host Server** (`server.rack` / `network-server-symbolic`) — Publish this machine over encrypted WBLK UDP (LAN IPv4, UDP port, Ed25519 `Pin PubKey`, drive/sparse-image target, Start/Stop, live TX/RX telemetry).
+  3. **Benchmark** (`gauge.with.dots.needle.67percent` / `speedometer`) — Direct encrypted UDP throughput & RTT percentile analyzer (`wblk-bench`).
+  4. **Security & Trust** (`lock.shield` / `security-high-symbolic`) — Cipher summary, active Ed25519 pubkey, session fingerprint, and `~/.config/wblk/known_servers` management.
+  5. **Activity & Logs** (`terminal` / `utilities-terminal-symbolic`) — Live monospace subprocess & protocol event stream.
+- **Persistent Setup Action:** Bottom of the sidebar provides **"Setup Connection..."** (`⌘⇧N`) to launch the **Setup & Initialization Wizard** anytime (and auto-opens on first run when `~/.config/wblk/known_servers` has no pinned servers).
 - **System Tray / Menu Bar Quick Widget:**
   - Displays connection status (`Connected` / `Offline`), clickable mounted drives (opens mount point in Finder / File Manager), `Scan Drives`, `Open Console`, and `Eject All`.
 
 ---
 
 ## 3. Core Component Patterns
+
+### 3.0 First-Run & Connection Setup Wizard (Dual-Role Initialization)
+A dedicated modal setup wizard (`640 × 520 px`) initializes the app cleanly instead of assuming a hardcoded server:
+1. **Role Selection:** Two visual cards — **Connect to Remote Server (Client)** vs **Publish This Machine (Host Server)**.
+2. **Client Initialization:**
+   - Server IPv4/Port field + Trust Method segmented picker (**Paste Server Ed25519 Public Key** vs **Trust on First Use (TOFU)**).
+   - **Test Connection & Pin Key** button runs a live 1-RTT X25519 handshake, verifies/pins the server key, displays `Handshake RTT` + drive count, and saves the endpoint before entering **Drives**.
+3. **Host Initialization:**
+   - UDP listen port (`9876`), share target (sparse disk image path + size MiB, or external unmounted disk), Read-Only toggle, preview of LAN IPv4 + Base64 `Pin PubKey`, and **Start Hosting Now** CTA.
 
 ### 3.1 Connection Header Bar (Top of Drives View)
 - Monospace `host:port` input (default `192.168.100.118:9876`).
@@ -86,6 +97,12 @@ Each exported drive renders as a card in a responsive 2-column grid (`14 px` gap
   - `256-Packet Sliding Anti-Replay`
 - Current server Base64 Ed25519 public key + Session Fingerprint with 1-click Copy.
 - Interactive editor for `~/.config/wblk/known_servers` (view, add/pin key, remove entry).
+
+### 3.5 Host Server Panel (Publish This Machine)
+- **Header Banner:** Status pill (`HOSTING ON <LAN_IP>:<PORT>` or `STOPPED`), Start/Stop CTA, and 1-click **Copy Client Command** (`wblk-mount --server <LAN_IP>:<PORT> --server-pubkey '<KEY>'`).
+- **Server Identity Card:** Persistent Ed25519 `Pin PubKey` (`~/.config/wblk/server_ed25519.key`) + Copy button.
+- **Target Configuration Card:** Toggle between **Sparse Raw Image** (path + size selector) and **External Unmounted Device** (with safety guard blocking OS boot disks and mounted partitions), plus Read-Only switch.
+- **Live Telemetry Grid:** Active Sessions, TX MB/s, RX MB/s, Blocks Read/Written, NACKs Handled, Auth Failures.
 
 ---
 

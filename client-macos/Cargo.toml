@@ -16,6 +16,10 @@ path = "src/bin/wblk-bench.rs"
 name = "wblk-mount"
 path = "src/bin/wblk-mount.rs"
 
+[[bin]]
+name = "wblk-server-mac"
+path = "src/bin/wblk-server-mac.rs"
+
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
