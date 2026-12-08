@@ -17,7 +17,7 @@ use wblk_client::crypto::parse_pubkey_base64;
 use wblk_client::prefetch::PrefetchBlockStore;
 use wblk_client::protocol::{
     AlignedBlock, BLOCK_SIZE, CHUNKS_PER_BLOCK, DEFAULT_PORT, DEFAULT_WINDOW_BLOCKS,
-    DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
+    DRIVE_FLAG_FILE_MODE, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY,
 };
 use wblk_client::storage::{BlockStore, ClientStats};
 
@@ -431,12 +431,26 @@ fn main() {
                 "RW"
             };
             let odirect = (d.flags & DRIVE_FLAG_O_DIRECT) != 0;
+            let file_mode = (d.flags & DRIVE_FLAG_FILE_MODE) != 0;
+            let backend = if file_mode {
+                "FILE-SHARE".to_string()
+            } else {
+                format!("O_DIRECT={odirect}")
+            };
             println!(
-                "  drive_id={} | {:<20} | {:>8.2} GiB ({} x {}B) | {} | O_DIRECT={}",
-                d.drive_id, d.label, gib, d.total_blocks, d.block_size, mode, odirect
+                "  drive_id={} | {:<20} | {:>8.2} GiB ({} x {}B) | {} | {}",
+                d.drive_id, d.label, gib, d.total_blocks, d.block_size, mode, backend
             );
         }
         return;
+    }
+
+    if info.file_mode {
+        eprintln!(
+            "Drive {} ({}) is exported in FILE-SHARE mode; block-level wblk-bench applies only to raw block drives.",
+            info.drive_id, info.label
+        );
+        process::exit(2);
     }
 
     let avail_blocks = info.total_blocks.saturating_sub(cli.start_lba as u64) as usize;

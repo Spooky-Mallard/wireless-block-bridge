@@ -239,7 +239,7 @@ final class WblkController: ObservableObject {
         var parsedDrives: [RemoteDrive] = []
 
         let drivePattern = try? NSRegularExpression(
-            pattern: #"drive_id=(\d+)\s*\|\s*(.+?)\s*\|\s*([0-9.]+)\s+GiB\s+\((\d+)\s+x\s+(\d+)B\)\s*\|\s*(RW|RO)\s*\|\s*O_DIRECT=(true|false)"#
+            pattern: #"drive_id=(\d+)\s*\|\s*(.+?)\s*\|\s*([0-9.]+)\s+GiB\s+\((\d+)\s+x\s+(\d+)B\)\s*\|\s*(RW|RO)\s*\|\s*(O_DIRECT=(?:true|false)|FILE-SHARE)"#
         )
 
         for rawLine in output.components(separatedBy: .newlines) {
@@ -268,7 +268,9 @@ final class WblkController: ObservableObject {
                 let totalBlocks = UInt64(str(4)) ?? 0
                 let blockSize = Int(str(5)) ?? 4096
                 let writable = str(6) == "RW"
-                let oDirect = str(7) == "true"
+                let backend = str(7)
+                let fileMode = backend == "FILE-SHARE"
+                let oDirect = backend == "O_DIRECT=true"
 
                 let prev = prevStates[id]
                 let ro = prev?.0 ?? !writable
@@ -282,6 +284,7 @@ final class WblkController: ObservableObject {
                         blockSize: blockSize,
                         serverWritable: writable,
                         oDirect: oDirect,
+                        fileMode: fileMode,
                         mountReadOnly: !writable || ro,
                         status: st
                     )
@@ -336,13 +339,14 @@ final class WblkController: ObservableObject {
                 if FileManager.default.fileExists(atPath: img) {
                     drives[idx].status = .loopbackOnly(mountpoint: nfsMp, imgPath: img)
                 } else {
+                    let nfsRo = snapshot.nfsReadOnlyByPath[nfsMp] ?? (!drive.fileMode || !drive.serverWritable)
                     drives[idx].status = .mountedVolume(
-                        device: "wblk-ntfs",
+                        device: drive.fileMode ? "wblk-share" : "wblk-ntfs",
                         volumePath: nfsMp,
                         loopbackPath: nfsMp,
-                        readOnly: true
+                        readOnly: nfsRo
                     )
-                    drives[idx].mountReadOnly = true
+                    drives[idx].mountReadOnly = nfsRo
                 }
             } else {
                 if case .error = drives[idx].status {
@@ -469,9 +473,13 @@ final class WblkController: ObservableObject {
             }
         }
 
-        // If raw .img exists, attach via hdiutil; otherwise direct userspace NTFS is already live at `mp`.
+        // If raw .img exists, attach via hdiutil; otherwise File Share or direct userspace NTFS is live at `mp`.
         if !FileManager.default.fileExists(atPath: imgPath) {
-            log(.ok, source: drive.label, "Direct userspace NTFS mounted at \(mp) (bypassing Tuxera & diskimagesiod)")
+            if drive.fileMode {
+                log(.ok, source: drive.label, "Mounted File Share (\(readOnly ? "RO" : "RW")) at \(mp)")
+            } else {
+                log(.ok, source: drive.label, "Direct userspace NTFS mounted at \(mp) (bypassing Tuxera & diskimagesiod)")
+            }
             mountingDriveIds.remove(drive.id)
             await refreshSystemMounts()
             return
@@ -944,6 +952,7 @@ final class WblkController: ObservableObject {
 
     private struct SystemMountSnapshot {
         let nfsMountpoints: [String]
+        let nfsReadOnlyByPath: [String: Bool]
         let attachedImages: [AttachedImage]
     }
 
@@ -1006,6 +1015,7 @@ final class WblkController: ObservableObject {
     nonisolated private static func inspectSystemMounts() -> SystemMountSnapshot {
         let mountOut = runSimpleCommand(executable: URL(fileURLWithPath: "/sbin/mount"), arguments: [])
         var nfsMountpoints: [String] = []
+        var nfsReadOnlyByPath: [String: Bool] = [:]
         for line in mountOut.stdout.components(separatedBy: .newlines) {
             // Format: "127.0.0.1:/ on /Users/spooky/mnt/wblk/Sage Cradle 2 (nfs, ...)"
             guard line.hasPrefix("127.0.0.1:/ on "),
@@ -1013,7 +1023,10 @@ final class WblkController: ObservableObject {
             else { continue }
             let startIdx = line.index(line.startIndex, offsetBy: "127.0.0.1:/ on ".count)
             if startIdx < parenIdx.lowerBound {
-                nfsMountpoints.append(String(line[startIdx..<parenIdx.lowerBound]))
+                let mp = String(line[startIdx..<parenIdx.lowerBound])
+                let opts = String(line[parenIdx.lowerBound...]).lowercased()
+                nfsMountpoints.append(mp)
+                nfsReadOnlyByPath[mp] = opts.contains("read-only")
             }
         }
 
@@ -1037,6 +1050,10 @@ final class WblkController: ObservableObject {
             }
         }
 
-        return SystemMountSnapshot(nfsMountpoints: nfsMountpoints, attachedImages: attachedImages)
+        return SystemMountSnapshot(
+            nfsMountpoints: nfsMountpoints,
+            nfsReadOnlyByPath: nfsReadOnlyByPath,
+            attachedImages: attachedImages
+        )
     }
 }

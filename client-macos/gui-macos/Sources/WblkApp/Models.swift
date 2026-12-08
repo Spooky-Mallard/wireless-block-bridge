@@ -72,6 +72,7 @@ struct RemoteDrive: Identifiable {
     let blockSize: Int
     let serverWritable: Bool
     let oDirect: Bool
+    let fileMode: Bool
     var mountReadOnly: Bool
     var status: DriveMountStatus = .offline
 

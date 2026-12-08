@@ -193,7 +193,9 @@ private struct DriveCardView: View {
 
                 // Badges & RW/RO Mode
                 HStack(spacing: 8) {
-                    if drive.oDirect {
+                    if drive.fileMode {
+                        TagBadge(text: "FILE-SHARE", color: WblkTheme.accentPrimary)
+                    } else if drive.oDirect {
                         TagBadge(text: "O_DIRECT", color: WblkTheme.statusSuccess)
                     }
                     TagBadge(
