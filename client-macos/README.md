@@ -1,33 +1,92 @@
-# Wireless Block Bridge — macOS Apple Silicon Client
+# Wireless Block Bridge — macOS Apple Silicon Client (`client-macos`)
 
-This directory is the landing zone for the macOS Apple Silicon client implementation.
+The Apple Silicon (`M4`, macOS Sequoia) Rust client half of **Wireless Block Bridge (`WBLK` v1)**, matching [`../protocol-spec/PROTOCOL.md`](../protocol-spec/PROTOCOL.md) and [`../server-linux`](../server-linux/NETWORK_STATUS.md) bit-for-bit.
 
-## Protocol & Wire Definitions
-Implement the client strictly against the authoritative specification in `../protocol-spec/`:
-- [`../protocol-spec/PROTOCOL.md`](../protocol-spec/PROTOCOL.md) — Complete cryptographic handshake, HKDF-SHA256 key schedule, AES-256-GCM AEAD framing, anti-replay rules, and Selective Repeat ARQ state machine.
-- [`../protocol-spec/constants.json`](../protocol-spec/constants.json) — Machine-readable wire constants.
-- [`../protocol-spec/wblk_wire.h`](../protocol-spec/wblk_wire.h) — Packed Little-Endian C header suitable for direct Swift bridging (`Objective-C/Swift bridging header` or C FFI).
+## Architecture
 
-## Linux Server Connection Details (HP Pavilion 15)
-- **Active LAN Interface:** `eno1` (1000 Mb/s Full Duplex Ethernet to router)
-- **Server IPv4 / UDP Port:** `192.168.100.118:9876`
-- **Transport Path:** HP Pavilion (`eno1` 1GbE) → Router → macOS (`5 GHz Wi-Fi`)
-- **Max UDP Payload:** `1,408` bytes (24B header/AAD + 1,368B ciphertext + 16B GCM tag; MTU-safe on 1500-byte LAN/Wi-Fi)
+- **`wblk-client` library (`src/`):**
+  - **Hardware-Accelerated Cryptography (`ring` ARMv8 AES/SHA256):** 1-RTT X25519 ephemeral ECDH, Ed25519 identity signature verification + persistent pinning (`~/.config/wblk/known_servers`), HKDF-SHA256 directional key derivation (`WBLK-v1-c2s`, `WBLK-v1-s2c`, `WBLK-v1-id`), AES-256-GCM AEAD (24-byte header AAD, 16-byte tag, 96-bit nonce), and 256-packet sliding anti-replay window.
+  - **High-Throughput UDP Transport (`net.rs`, `window.rs`, `client.rs`):** Auto-tunes `SO_RCVBUF` / `SO_SNDBUF` up to `kern.ipc.maxsockbuf`, maintains up to **128 blocks in flight** in pre-allocated 4,096-byte aligned buffers, emits encrypted `NACK_BITMAP`s immediately on gaps or on a **2 ms timer**, and automatically re-keys near `2^32` packets or after a server restart.
+  - **32-Block Sequential Read-Ahead (`prefetch.rs`):** Coalescing + asynchronous lookahead cache (`256` × 4 KB aligned slots) with write-through coherence for fast LLM weight and game asset streaming.
+- **`wblk-mount` (`src/bin/wblk-mount.rs`):** Zero-kext, zero-reboot userspace loopback daemon. Defaults to a pure-Rust **NFSv3 + MOUNTv3 TCP loopback server** mounted natively via `/sbin/mount_nfs`, exposing `<drive_label>.img` and `INFO.txt` (optional `--features fuse` enables macFUSE).
+- **`wblk-bench` (`src/bin/wblk-bench.rs`):** Direct encrypted UDP benchmark CLI measuring sequential & random **4 KB** and **1 MB** throughput (MB/s, IOPS), RTT latency percentiles (avg/p50/p95/p99), NACK retransmits, and packet loss.
 
-## Recommended Apple Silicon Implementation Stack
-- **Cryptography:** Apple `CryptoKit` (hardware-accelerated on Apple Silicon):
-  - `Curve25519.Signing.PublicKey` to verify the server's pinned Ed25519 identity key (TOFU; server prints its Base64 public key on startup).
-  - `Curve25519.KeyAgreement.PrivateKey` for ephemeral X25519 ECDH.
-  - `HKDF<SHA256>` with `salt = client_nonce` and exact domain-separated `info` labels (`WBLK-v1-c2s`, `WBLK-v1-s2c`, `WBLK-v1-id`).
-  - `AES.GCM` with 96-bit nonce (`nonce_prefix[4] || pkt_counter_le[8]`) and the 24-byte `wblk_header_t` passed as authenticating `additionalData`.
-- **Networking:** BSD UDP sockets (`recvmsg` / `sendmsg` or `Network.framework` UDP `NWConnection`) with `SO_RCVBUF` / `SO_SNDBUF` tuned >= 4 MB.
-- **Virtual Block Device / Drive Exposure on macOS:**
-  - User-space **NBD / FUSE / virtual disk image** (`hdiutil attach` / DriverKit `IOUserBlockStorageDevice` / FUSE raw device file) backed by a 128-block sliding window over `WBLK`.
-  - Use `DriveCatalog` returned inside `HANDSHAKE_RESP` to discover and select available Linux drives (`drive_id` 0, 1, 2, ... such as `Sage Cradle 2`, `Sage's Cradle`, `New Volume`, or a newly attached external USB-C SSD).
+---
 
-## Handshake & Verification Checklist
-1. Pin the Base64 Ed25519 public key printed by `wblk-server` on first launch.
-2. Send a 72-byte `HANDSHAKE_INIT` (`0x06`) with `chunk_idx = desired_drive_id` (or `0` to inspect the catalog).
-3. Verify the 64-byte Ed25519 signature over `client_ephemeral_pk (32) || server_ephemeral_pk (32) || client_nonce (16)` using the pinned identity key **before** trusting `HandshakeBody`.
-4. Decrypt `HandshakeBody` using `s2c_key` with `pkt_counter = 0` and verify `block_size == 4096` and `max_window_blocks == 128`.
-5. Start sending `READ_REQ` (`0x01`) and `WRITE_CHUNK` (`0x03`) frames with strictly increasing `pkt_counter >= 1`.
+## Build & Test (macOS Apple Silicon)
+
+```bash
+cd client-macos
+
+# Run unit + loopback integration tests (Ed25519 rejection, AEAD tamper, 5% loss NACK recovery, auto-rekey, read-ahead, NFSv3 RPC)
+cargo test -- --nocapture
+
+# Build release binaries
+cargo build --release
+```
+
+### Optional macOS UDP Socket Buffer Tuning
+
+macOS defaults `kern.ipc.maxsockbuf` to `8388608` (8 MiB), which `wblk-client` automatically probes and uses. To raise it to 16 MiB for heavy multi-window Wi-Fi bursts:
+
+```bash
+sudo sysctl -w kern.ipc.maxsockbuf=16777216
+```
+
+---
+
+## Connecting to the HP Pavilion Server (`192.168.100.118:9876`)
+
+1. Start `wblk-server` on your HP Pavilion and copy the Base64 **`Pin PubKey`** printed in its startup banner.
+
+2. **Inspect available remote drives:**
+   ```bash
+   ./target/release/wblk-bench \
+     --server 192.168.100.118:9876 \
+     --server-pubkey '<BASE64_PUBKEY>' \
+     --list-drives
+   ```
+   *(After the first verified handshake, the server's key is pinned to `~/.config/wblk/known_servers`, so subsequent commands do not require `--server-pubkey`.)*
+
+3. **Run encrypted wireless throughput & latency benchmarks:**
+   ```bash
+   # Safe read-only benchmark against drive 0
+   ./target/release/wblk-bench \
+     --server 192.168.100.118:9876 \
+     --drive-id 0 \
+     --read-only
+
+   # Sequential read-ahead benchmark (with 32-block prefetcher enabled)
+   ./target/release/wblk-bench \
+     --server 192.168.100.118:9876 \
+     --drive-id 0 \
+     --read-only \
+     --prefetch
+
+   # Full read/write + payload verification benchmark (against --test-image or RW drive)
+   ./target/release/wblk-bench \
+     --server 192.168.100.118:9876 \
+     --drive-id 0 \
+     --verify
+   ```
+
+4. **Mount a remote drive in userspace (no kext / no reboot):**
+   ```bash
+   ./target/release/wblk-mount \
+     --server 192.168.100.118:9876 \
+     --server-pubkey '<BASE64_PUBKEY>' \
+     --drive-id 0 \
+     --mountpoint ~/mnt/wblk
+   ```
+   Once mounted, `<drive_label>.img` appears inside `~/mnt/wblk/`. You can read/write it directly, stream files from it, or attach it as a raw macOS disk device via `hdiutil`:
+   ```bash
+   hdiutil attach -imagekey diskimage-class=CRawDiskImage -readonly ~/mnt/wblk/<drive_label>.img
+   ```
+   Press `Ctrl+C` in `wblk-mount` to unmount cleanly and shut down.
+
+### Optional macFUSE Build
+If you have `macFUSE` kernel/FSKit extensions enabled and want to use `--backend fuse`:
+```bash
+cargo build --release --features fuse
+./target/release/wblk-mount --backend fuse --server 192.168.100.118:9876 --drive-id 0 --mountpoint ~/mnt/wblk
+```

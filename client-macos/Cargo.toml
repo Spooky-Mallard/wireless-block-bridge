@@ -1,0 +1,33 @@
+[package]
+name = "wblk-client"
+version = "0.1.0"
+edition = "2021"
+description = "macOS Apple Silicon encrypted UDP raw block storage client (WBLK v1)"
+
+[lib]
+name = "wblk_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wblk-bench"
+path = "src/bin/wblk-bench.rs"
+
+[[bin]]
+name = "wblk-mount"
+path = "src/bin/wblk-mount.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+ring = "0.17"
+fuser = { version = "0.14", optional = true }
+
+[features]
+default = []
+fuse = ["dep:fuser"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
