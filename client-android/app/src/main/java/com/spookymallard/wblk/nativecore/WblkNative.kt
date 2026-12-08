@@ -128,32 +128,41 @@ object WblkNative {
         pubkey: String,
         tofu: Boolean,
         knownServersPath: String,
-    ): ScanDrivesResult {
+    ): ScanDrivesResult = try {
         val obj = JSONObject(nativeScanDrives(serverAddr, pubkey, tofu, knownServersPath))
         val arr = obj.optJSONArray("drives") ?: JSONArray()
         val drives = buildList {
             for (i in 0 until arr.length()) {
-                val d = arr.getJSONObject(i)
+                val d = arr.optJSONObject(i) ?: continue
                 add(
                     RemoteDriveInfo(
-                        driveId = d.getInt("driveId"),
-                        label = d.getString("label"),
-                        totalBlocks = d.getLong("totalBlocks"),
-                        blockSize = d.getInt("blockSize"),
-                        sizeGiB = d.getDouble("sizeGiB"),
+                        driveId = d.optInt("driveId", 0),
+                        label = d.optString("label", "Drive ${d.optInt("driveId", i)}"),
+                        totalBlocks = d.optLong("totalBlocks", 0L),
+                        blockSize = d.optInt("blockSize", 4096),
+                        sizeGiB = d.optDouble("sizeGib", d.optDouble("sizeGiB", 0.0)),
                         writable = d.optBoolean("writable", false),
                         oDirect = d.optBoolean("oDirect", false),
                     )
                 )
             }
         }
-        return ScanDrivesResult(
+        ScanDrivesResult(
             ok = obj.optBoolean("ok", false),
             error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
             serverPubkey = obj.optString("serverPubkey"),
             sessionFp = obj.optString("sessionFp"),
             handshakeMs = obj.optDouble("handshakeMs", 0.0),
             drives = drives,
+        )
+    } catch (t: Throwable) {
+        ScanDrivesResult(
+            ok = false,
+            error = t.message ?: "Failed to parse scanDrives response",
+            serverPubkey = "",
+            sessionFp = "",
+            handshakeMs = 0.0,
+            drives = emptyList(),
         )
     }
 
@@ -163,9 +172,9 @@ object WblkNative {
         pubkey: String,
         tofu: Boolean,
         knownServersPath: String,
-    ): MountDriveResult {
+    ): MountDriveResult = try {
         val obj = JSONObject(nativeMountDrive(serverAddr, driveId, pubkey, tofu, knownServersPath))
-        return MountDriveResult(
+        MountDriveResult(
             ok = obj.optBoolean("ok", false),
             error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
             driveId = obj.optInt("driveId", driveId),
@@ -174,43 +183,63 @@ object WblkNative {
             totalBytes = obj.optLong("totalBytes", 0L),
             rootDocId = obj.optString("rootDocId"),
         )
+    } catch (t: Throwable) {
+        MountDriveResult(
+            ok = false,
+            error = t.message ?: "Failed to parse mountDrive response",
+            driveId = driveId,
+            label = "",
+            fsType = "",
+            totalBytes = 0L,
+            rootDocId = "",
+        )
     }
 
-    fun mountedDrives(): List<MountedDriveSummary> {
+    fun mountedDrives(): List<MountedDriveSummary> = try {
         val arr = JSONArray(nativeMountedDrivesJson())
-        return buildList {
+        buildList {
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                val o = arr.optJSONObject(i) ?: continue
                 add(
                     MountedDriveSummary(
-                        driveId = o.getInt("driveId"),
-                        label = o.getString("label"),
-                        fsType = o.getString("fsType"),
-                        totalBytes = o.getLong("totalBytes"),
-                        rootDocId = o.getString("rootDocId"),
+                        driveId = o.optInt("driveId", 0),
+                        label = o.optString("label"),
+                        fsType = o.optString("fsType"),
+                        totalBytes = o.optLong("totalBytes", 0L),
+                        rootDocId = o.optString("rootDocId"),
                     )
                 )
             }
         }
+    } catch (_: Throwable) {
+        emptyList()
     }
 
     fun listDir(driveId: Int, docId: String): List<FsEntryInfo> {
-        val obj = JSONObject(nativeListDir(driveId, docId))
-        if (!obj.optBoolean("ok", false)) return emptyList()
-        val arr = obj.optJSONArray("entries") ?: JSONArray()
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val e = arr.getJSONObject(i)
-                add(parseEntry(e))
+        return try {
+            val obj = JSONObject(nativeListDir(driveId, docId))
+            if (!obj.optBoolean("ok", false)) return emptyList()
+            val arr = obj.optJSONArray("entries") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    add(parseEntry(e))
+                }
             }
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
     fun statEntry(driveId: Int, docId: String): FsEntryInfo? {
-        val obj = JSONObject(nativeStatEntry(driveId, docId))
-        if (!obj.optBoolean("ok", false)) return null
-        val e = obj.optJSONObject("entry") ?: return null
-        return parseEntry(e)
+        return try {
+            val obj = JSONObject(nativeStatEntry(driveId, docId))
+            if (!obj.optBoolean("ok", false)) return null
+            val e = obj.optJSONObject("entry") ?: return null
+            parseEntry(e)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun connect(
@@ -259,7 +288,7 @@ object WblkNative {
         sizeMb: Int,
         windowBlocks: Int,
         prefetch: Boolean,
-    ): BenchRunResult {
+    ): BenchRunResult = try {
         val obj = JSONObject(
             nativeRunBenchmark(
                 serverAddr, driveId, pubkey, tofu, knownServersPath, sizeMb, windowBlocks, prefetch
@@ -268,30 +297,37 @@ object WblkNative {
         val arr = obj.optJSONArray("phases") ?: JSONArray()
         val phases = buildList {
             for (i in 0 until arr.length()) {
-                val p = arr.getJSONObject(i)
+                val p = arr.optJSONObject(i) ?: continue
                 add(
                     BenchPhaseInfo(
-                        name = p.getString("name"),
-                        mbPerSec = p.getDouble("mbPerSec"),
-                        opsPerSec = p.getDouble("opsPerSec"),
-                        avgMs = p.getDouble("avgMs"),
-                        p95Ms = p.getDouble("p95Ms"),
-                        nacks = p.getLong("nacks"),
+                        name = p.optString("name"),
+                        mbPerSec = p.optDouble("mbPerSec", 0.0),
+                        opsPerSec = p.optDouble("opsPerSec", 0.0),
+                        avgMs = p.optDouble("avgMs", 0.0),
+                        p95Ms = p.optDouble("p95Ms", 0.0),
+                        nacks = p.optLong("nacks", 0L),
                     )
                 )
             }
         }
-        return BenchRunResult(
+        BenchRunResult(
             ok = obj.optBoolean("ok", false),
             error = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" },
             handshakeMs = obj.optDouble("handshakeMs", 0.0),
             phases = phases,
         )
+    } catch (t: Throwable) {
+        BenchRunResult(
+            ok = false,
+            error = t.message ?: "Failed to parse benchmark response",
+            handshakeMs = 0.0,
+            phases = emptyList(),
+        )
     }
 
     private fun parseEntry(e: JSONObject): FsEntryInfo = FsEntryInfo(
-        docId = e.getString("docId"),
-        name = e.getString("name"),
+        docId = e.optString("docId"),
+        name = e.optString("name"),
         isDir = e.optBoolean("isDir", false),
         size = e.optLong("size", 0L),
         modifiedMs = e.optLong("modifiedMs", 0L),
