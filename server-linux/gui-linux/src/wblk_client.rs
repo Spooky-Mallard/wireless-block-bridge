@@ -3,13 +3,14 @@
 
 use std::collections::HashSet;
 use std::net::UdpSocket;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use wblk_server::crypto::{ClientHandshakePending, SessionCrypto};
 use wblk_server::protocol::{
-    chunk_range, encode_read_req, HandshakeBody, MsgType, NackBitmap, BLOCK_SIZE,
-    CHUNKS_PER_BLOCK, HEADER_SIZE, MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
+    chunk_range, encode_read_req, MsgType, NackBitmap, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE,
+    CAP_READ_ONLY, CHUNKS_PER_BLOCK, DRIVE_FLAG_O_DIRECT, DRIVE_FLAG_READ_ONLY, HEADER_SIZE,
+    MAX_UDP_PAYLOAD, MAX_WINDOW_BLOCKS,
 };
 
 use crate::known_servers::encode_pubkey_base64;
@@ -20,17 +21,35 @@ pub enum TrustMode {
     PinnedKey([u8; 32]),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteDriveInfo {
+    pub drive_id: u16,
+    pub label: String,
+    pub block_size: u32,
+    pub total_blocks: u64,
+    pub total_bytes: u64,
+    pub read_only: bool,
+    pub o_direct: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RemoteProbeResult {
     pub endpoint: String,
     pub rtt_ms: f64,
+    #[serde(skip_serializing)]
     pub server_pubkey: [u8; 32],
     pub server_pubkey_b64: String,
     pub session_fingerprint: String,
-    pub body: HandshakeBody,
+    pub protocol_version: u16,
+    pub max_window_blocks: u16,
+    pub block_size: u32,
+    pub active_drive_id: u16,
+    pub o_direct: bool,
+    pub read_only: bool,
+    pub drives: Vec<RemoteDriveInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BenchmarkPhaseResult {
     pub name: String,
     pub mb_per_sec: f64,
@@ -45,7 +64,7 @@ pub struct BenchmarkPhaseResult {
     pub blocks_completed: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BenchmarkReport {
     pub endpoint: String,
     pub drive_id: u16,
@@ -54,7 +73,7 @@ pub struct BenchmarkReport {
 }
 
 /// Runs a 1-RTT X25519 + Ed25519 handshake against `endpoint` and returns the
-/// decrypted `HandshakeBody` + server drive catalog.
+/// decrypted drive catalog.
 pub fn probe_remote_server(
     endpoint: &str,
     desired_drive_id: u16,
@@ -96,31 +115,54 @@ pub fn probe_remote_server(
         .finish(&resp_buf[..n], &expected_pk)
         .map_err(|e| format!("handshake verification failed: {e}"))?;
 
+    let cap_o_direct = (body.capabilities & CAP_O_DIRECT_ACTIVE) != 0;
+    let drives = body
+        .drives
+        .iter()
+        .map(|d| RemoteDriveInfo {
+            drive_id: d.drive_id,
+            label: d.label.clone(),
+            block_size: d.block_size,
+            total_blocks: d.total_blocks,
+            total_bytes: d.total_blocks.saturating_mul(d.block_size as u64),
+            read_only: (d.flags & DRIVE_FLAG_READ_ONLY) != 0,
+            o_direct: (d.flags & DRIVE_FLAG_O_DIRECT) != 0 || cap_o_direct,
+        })
+        .collect();
+
     Ok(RemoteProbeResult {
         endpoint: endpoint.trim().to_string(),
         rtt_ms,
         server_pubkey: expected_pk,
         server_pubkey_b64: encode_pubkey_base64(&expected_pk),
         session_fingerprint: sess.fingerprint_hex(),
-        body,
+        protocol_version: body.protocol_version,
+        max_window_blocks: body.max_window_blocks,
+        block_size: body.block_size,
+        active_drive_id: body.active_drive_id,
+        o_direct: cap_o_direct,
+        read_only: (body.capabilities & CAP_READ_ONLY) != 0,
+        drives,
     })
 }
 
 /// Runs a safe read-only encrypted UDP throughput & latency benchmark against a remote
 /// or local WBLK v1 server.
-#[allow(clippy::too_many_arguments)]
-pub fn run_remote_benchmark(
+pub fn run_remote_benchmark<F>(
     endpoint: &str,
     pinned_pk: [u8; 32],
     drive_id: u16,
     window_blocks: u16,
     transfer_mib: u64,
     read_ahead: bool,
-    status_cb: &Sender<String>,
-) -> Result<BenchmarkReport, String> {
+    mut on_progress: F,
+) -> Result<BenchmarkReport, String>
+where
+    F: FnMut(&str),
+{
     let sock = UdpSocket::bind("0.0.0.0:0")
         .map_err(|e| format!("bind client socket failed: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_millis(45)))
+    sock.set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("set_read_timeout failed: {e}"))?;
     sock.connect(endpoint.trim())
         .map_err(|e| format!("connect '{endpoint}' failed: {e}"))?;
@@ -131,15 +173,10 @@ pub fn run_remote_benchmark(
         .map_err(|e| format!("send handshake failed: {e}"))?;
 
     let mut resp_buf = [0u8; 1500];
-    let n = {
-        // Wait up to 2s for handshake before entering tight 45ms loop
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-        let r = sock
-            .recv(&mut resp_buf)
-            .map_err(|e| format!("handshake recv failed: {e}"))?;
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(45)));
-        r
-    };
+    let n = sock
+        .recv(&mut resp_buf)
+        .map_err(|e| format!("handshake recv failed: {e}"))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(45)));
 
     let (mut sess, body) = pending
         .finish(&resp_buf[..n], &pinned_pk)
@@ -155,12 +192,11 @@ pub fn run_remote_benchmark(
     let total_blocks = body.total_blocks.max(1);
     let win = (window_blocks as usize).clamp(1, MAX_WINDOW_BLOCKS);
 
-    let _ = status_cb.send(format!(
+    on_progress(&format!(
         "Benchmarking '{drive_label}' on {endpoint} (KeyFP={}, window={win})...",
         sess.fingerprint_hex()
     ));
 
-    // Phase 1: Sequential windowed read
     let seq_target_blocks = ((transfer_mib * 1024 * 1024) / BLOCK_SIZE as u64)
         .min(total_blocks)
         .max(1);
@@ -170,15 +206,14 @@ pub fn run_remote_benchmark(
         win
     };
     let phase1 = run_seq_read_phase(&sock, &mut sess, seq_target_blocks, seq_win)?;
-    let _ = status_cb.send(format!(
+    on_progress(&format!(
         "Phase 1 ({}) complete: {:.2} MB/s, p95={:.2} ms",
         phase1.name, phase1.mb_per_sec, phase1.p95_ms
     ));
 
-    // Phase 2: Random 4 KB single-block reads
     let rand_ops = ((transfer_mib * 256) / 8).clamp(64, 512);
     let phase2 = run_rand_4k_phase(&sock, &mut sess, total_blocks, rand_ops)?;
-    let _ = status_cb.send(format!(
+    on_progress(&format!(
         "Phase 2 ({}) complete: {:.2} MB/s ({:.0} IOPS), p95={:.2} ms",
         phase2.name, phase2.mb_per_sec, phase2.ops_per_sec, phase2.p95_ms
     ));
@@ -318,7 +353,6 @@ fn run_rand_4k_phase(
 
     let total_t0 = Instant::now();
     for _ in 0..ops {
-        // Xorshift64*
         rng_state ^= rng_state >> 12;
         rng_state ^= rng_state << 25;
         rng_state ^= rng_state >> 27;
@@ -490,23 +524,26 @@ mod tests {
         // 1) TOFU probe
         let probe = probe_remote_server(&endpoint, 0, TrustMode::TrustOnFirstUse).unwrap();
         assert_eq!(probe.server_pubkey, expected_pk);
-        assert_eq!(probe.body.drives.len(), 1);
-        assert_eq!(probe.body.drives[0].label, "gui-bench-disk");
+        assert_eq!(probe.drives.len(), 1);
+        assert_eq!(probe.drives[0].label, "gui-bench-disk");
 
         // 2) Pinned probe
         let probe2 = probe_remote_server(&endpoint, 0, TrustMode::PinnedKey(expected_pk)).unwrap();
-        assert_eq!(probe2.body.total_blocks, 1024);
+        assert_eq!(probe2.drives[0].total_blocks, 1024);
 
         // 3) Encrypted UDP benchmark (2 MiB on 4 MiB sparse image)
-        let (st_tx, _st_rx) = mpsc::channel();
-        let rep = run_remote_benchmark(&endpoint, expected_pk, 0, 32, 2, true, &st_tx).unwrap();
+        let mut logs = Vec::new();
+        let rep = run_remote_benchmark(&endpoint, expected_pk, 0, 32, 2, true, |msg| {
+            logs.push(msg.to_string());
+        })
+        .unwrap();
         assert_eq!(rep.phases.len(), 2);
         assert!(rep.phases[0].mb_per_sec > 0.0);
         assert!(rep.phases[1].ops_per_sec > 0.0);
+        assert!(!logs.is_empty());
 
         shutdown.store(true, Ordering::SeqCst);
         srv_handle.join().unwrap().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
-

@@ -1,5 +1,4 @@
-//! Persistent Ed25519 server key pinning store (`~/.config/wblk/known_servers`)
-//! and lightweight GUI state persistence (`~/.config/wblk/gui_state.ini`).
+//! Persistent Ed25519 server key pinning store (`~/.config/wblk/known_servers`).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -9,6 +8,13 @@ use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KnownServerEntry {
+    pub endpoint: String,
+    pub pubkey_b64: String,
+}
 
 pub fn encode_pubkey_base64(pk: &[u8; 32]) -> String {
     BASE64_STANDARD.encode(pk)
@@ -41,14 +47,6 @@ impl KnownServers {
         home.join(".config").join("wblk").join("known_servers")
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn entries(&self) -> &BTreeMap<String, [u8; 32]> {
-        &self.entries
-    }
-
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         if path.exists() {
@@ -72,6 +70,16 @@ impl KnownServers {
         })
     }
 
+    pub fn to_json_list(&self) -> Vec<KnownServerEntry> {
+        self.entries
+            .iter()
+            .map(|(endpoint, pk)| KnownServerEntry {
+                endpoint: endpoint.clone(),
+                pubkey_b64: encode_pubkey_base64(pk),
+            })
+            .collect()
+    }
+
     pub fn lookup(&self, endpoint: &str) -> Option<[u8; 32]> {
         self.entries.get(endpoint).copied()
     }
@@ -82,7 +90,7 @@ impl KnownServers {
     }
 
     pub fn remove(&mut self, endpoint: &str) -> io::Result<bool> {
-        let removed = self.entries.remove(endpoint).is_some();
+        let removed = self.entries.remove(endpoint.trim()).is_some();
         if removed {
             self.save()?;
         }
@@ -125,74 +133,6 @@ impl KnownServers {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct GuiPrefs {
-    pub initialized: bool,
-    pub last_role: String,
-    pub remote_endpoint: String,
-    pub host_port: String,
-}
-
-impl GuiPrefs {
-    pub fn default_path() -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join(".config").join("wblk").join("gui_state.ini")
-    }
-
-    pub fn load(path: &Path) -> Self {
-        let mut prefs = Self {
-            initialized: false,
-            last_role: "host".to_string(),
-            remote_endpoint: "192.168.100.118:9876".to_string(),
-            host_port: "9876".to_string(),
-        };
-        if let Ok(text) = fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    match key {
-                        "initialized" => prefs.initialized = val == "true",
-                        "last_role" if !val.is_empty() => prefs.last_role = val.to_string(),
-                        "remote_endpoint" if !val.is_empty() => {
-                            prefs.remote_endpoint = val.to_string()
-                        }
-                        "host_port" if !val.is_empty() => prefs.host_port = val.to_string(),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        prefs
-    }
-
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-        }
-        let body = format!(
-            "initialized={}\nlast_role={}\nremote_endpoint={}\nhost_port={}\n",
-            self.initialized, self.last_role, self.remote_endpoint, self.host_port
-        );
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,7 +154,7 @@ mod tests {
 
         let key = [0x42u8; 32];
         let mut store = KnownServers::load(&path).unwrap();
-        assert!(store.entries().is_empty());
+        assert!(store.to_json_list().is_empty());
 
         store.pin("192.168.100.118:9876", &key).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;

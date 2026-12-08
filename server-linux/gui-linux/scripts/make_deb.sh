@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages wblk-server and wblk-server-gui into an amd64 .deb archive under ./dist/.
+# Packages wblk-server, wblk-gui-helper, and the GTK4 + Libadwaita console
+# into an amd64 .deb archive under ./dist/.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUI_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -19,13 +20,16 @@ python3 "${SCRIPT_DIR}/generate_icon.py" "${GUI_DIR}/assets"
 echo "=== 2. Building wblk-server (release) ==="
 cargo build --release --manifest-path "${SERVER_DIR}/Cargo.toml"
 
-echo "=== 3. Building wblk-server-gui (release) ==="
+echo "=== 3. Building wblk-gui-helper (release) ==="
 cargo build --release --manifest-path "${GUI_DIR}/Cargo.toml"
 
-SERVER_BIN="${SERVER_DIR}/target/release/wblk-server"
-GUI_BIN="${GUI_DIR}/target/release/wblk-server-gui"
+echo "=== 4. Syntax-checking GTK4 UI ==="
+python3 -m py_compile "${GUI_DIR}/ui/wblk_gui.py"
 
-echo "=== 4. Staging Debian package filesystem ==="
+SERVER_BIN="${SERVER_DIR}/target/release/wblk-server"
+HELPER_BIN="${GUI_DIR}/target/release/wblk-gui-helper"
+
+echo "=== 5. Staging Debian package filesystem ==="
 rm -rf "$STAGE_DIR"
 mkdir -p \
     "${STAGE_DIR}/DEBIAN" \
@@ -36,8 +40,10 @@ mkdir -p \
     "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 "$SERVER_BIN" "${STAGE_DIR}/usr/local/bin/wblk-server"
-install -m 0755 "$GUI_BIN" "${STAGE_DIR}/usr/local/bin/wblk-server-gui"
+install -m 0755 "$HELPER_BIN" "${STAGE_DIR}/usr/local/bin/wblk-gui-helper"
+install -m 0755 "${GUI_DIR}/ui/wblk_gui.py" "${STAGE_DIR}/usr/local/bin/wblk-server-gui"
 install -m 0755 "${SERVER_DIR}/scripts/setup_net.sh" "${STAGE_DIR}/usr/local/share/wireless-block-bridge/setup_net.sh"
+install -m 0644 "${GUI_DIR}/assets/style.css" "${STAGE_DIR}/usr/local/share/wireless-block-bridge/style.css"
 install -m 0644 "${GUI_DIR}/assets/wireless-block-bridge.desktop" "${STAGE_DIR}/usr/share/applications/wireless-block-bridge.desktop"
 install -m 0644 "${GUI_DIR}/assets/wireless-block-bridge.png" "${STAGE_DIR}/usr/share/icons/hicolor/256x256/apps/wireless-block-bridge.png"
 install -m 0644 "${GUI_DIR}/assets/wireless-block-bridge.svg" "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps/wireless-block-bridge.svg"
@@ -52,13 +58,13 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Spooky-Mallard <matthewmumbere@gmail.com>
-Depends: libc6, libgcc-s1, iproute2
+Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, libc6, libgcc-s1, iproute2
 Recommends: pkexec, wl-clipboard | xclip
 Homepage: https://github.com/Spooky-Mallard/wireless-block-bridge
-Description: Wireless Block Bridge (WBLK v1) Linux Server & Desktop Console
+Description: Wireless Block Bridge (WBLK v1) Linux Server & GTK4 Console
  High-performance, AES-256-GCM encrypted UDP raw block storage server
- (O_DIRECT + recvmmsg/sendmmsg + NACK ARQ) and Precision Storage Console
- desktop GUI for Debian/Ubuntu x86_64.
+ (O_DIRECT + recvmmsg/sendmmsg + NACK ARQ) and native GTK4 + Libadwaita
+ Precision Storage Console for Debian/Ubuntu x86_64.
 EOF
 
 cat >"${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
@@ -74,7 +80,7 @@ exit 0
 EOF
 chmod 0755 "${STAGE_DIR}/DEBIAN/postinst"
 
-echo "=== 5. Building .deb archive ==="
+echo "=== 6. Building .deb archive ==="
 dpkg-deb --build --root-owner-group "$STAGE_DIR" "$DEB_FILE"
 
 echo ""

@@ -1,17 +1,18 @@
 [package]
-name = "wblk-server-gui"
+name = "wblk-gui-helper"
 version = "1.0.0"
 edition = "2021"
-description = "Linux/Debian x86_64 desktop console for Wireless Block Bridge (WBLK v1)"
+description = "Rust WBLK v1 protocol, drive discovery, and benchmark helper for the Linux GTK4 GUI"
 
 [[bin]]
-name = "wblk-server-gui"
+name = "wblk-gui-helper"
 path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 wblk-server = { path = ".." }
 
 [profile.release]

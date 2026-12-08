@@ -1,85 +1,192 @@
-//! Entry point for Wireless Block Bridge Linux Desktop Console (`wblk-server-gui`).
+//! Compiled Rust JSON helper (`wblk-gui-helper`) for the GTK4 + Libadwaita console.
+//! Handles WBLK v1 cryptography, X25519+Ed25519 handshakes, UDP benchmarking,
+//! `MountGuard` local drive discovery, and `~/.config/wblk/known_servers` management.
 
-mod app;
 mod backend;
 mod known_servers;
-mod theme;
 mod wblk_client;
 
-use std::sync::Arc;
+use std::env;
+use std::process;
 
-use eframe::egui;
+use serde::Serialize;
 
-use app::WblkGuiApp;
 use backend::{
     check_net_buffers, detect_lan_ipv4, find_setup_net_script, find_wblk_server_bin,
-    load_or_create_server_pubkey, scan_local_drives,
+    load_or_create_server_pubkey, scan_local_drives, LocalDriveItem, NetBufferStatus,
 };
-use theme::build_window_icon_rgba;
+use known_servers::{parse_pubkey_base64, KnownServerEntry, KnownServers};
+use wblk_client::{probe_remote_server, run_remote_benchmark, TrustMode};
 
-fn run_self_check() -> Result<(), String> {
-    let lan_ip = detect_lan_ipv4();
-    let bin = find_wblk_server_bin();
-    let script = find_setup_net_script();
-    let bufs = check_net_buffers();
-    let drives = scan_local_drives(&[]);
-    let (key_path, pubkey) = load_or_create_server_pubkey()?;
-
-    let safe_count = drives.iter().filter(|d| d.protected_reason.is_none()).count();
-    println!("=== Wireless Block Bridge Linux GUI Self-Check ===");
-    println!("LAN IPv4     : {lan_ip}");
-    println!(
-        "wblk-server  : {}",
-        bin.as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "NOT FOUND".to_string())
-    );
-    println!(
-        "setup_net.sh : {}",
-        script
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "NOT FOUND".to_string())
-    );
-    println!(
-        "UDP Buffers  : rmem_max={} wmem_max={} backlog={} tuned={}",
-        bufs.rmem_max, bufs.wmem_max, bufs.netdev_max_backlog, bufs.tuned
-    );
-    println!("Identity Key : {}", key_path.display());
-    println!("Pin PubKey   : {pubkey}");
-    println!(
-        "Local Drives : {} total ({} safe unmounted)",
-        drives.len(),
-        safe_count
-    );
-    for d in drives.iter().filter(|d| d.protected_reason.is_none()) {
-        println!("  [SAFE] {} ({})", d.path.display(), d.label);
-    }
-    Ok(())
+#[derive(Serialize)]
+struct HelperInfo {
+    lan_ip: String,
+    identity_key_path: String,
+    pubkey_b64: String,
+    wblk_server_bin: Option<String>,
+    setup_net_script: Option<String>,
+    net_buffers: NetBufferStatus,
+    drives: Vec<LocalDriveItem>,
+    known_servers: Vec<KnownServerEntry>,
 }
 
-fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--self-check") {
-        if let Err(e) = run_self_check() {
-            eprintln!("Self-check failed: {e}");
-            std::process::exit(1);
+fn print_json<T: Serialize>(val: &T) {
+    match serde_json::to_string(val) {
+        Ok(s) => println!("{s}"),
+        Err(e) => {
+            eprintln!("JSON serialization error: {e}");
+            process::exit(1);
         }
-        return Ok(());
     }
+}
 
-    let icon = build_window_icon_rgba();
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Wireless Block Bridge")
-            .with_inner_size([1220.0, 780.0])
-            .with_min_inner_size([1000.0, 660.0])
-            .with_icon(Arc::new(icon)),
-        ..Default::default()
-    };
+fn fail(msg: &str) -> ! {
+    eprintln!("{msg}");
+    process::exit(1);
+}
 
-    eframe::run_native(
-        "Wireless Block Bridge",
-        native_options,
-        Box::new(|cc| Ok(Box::new(WblkGuiApp::new(cc)))),
-    )
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("info");
+
+    match cmd {
+        "info" => {
+            let lan_ip = detect_lan_ipv4();
+            let (id_path, pubkey_b64) = match load_or_create_server_pubkey() {
+                Ok(v) => (v.0.display().to_string(), v.1),
+                Err(e) => fail(&e),
+            };
+            let wblk_server_bin = find_wblk_server_bin().map(|p| p.display().to_string());
+            let setup_net_script = find_setup_net_script().map(|p| p.display().to_string());
+            let net_buffers = check_net_buffers();
+            let drives = scan_local_drives();
+            let known = KnownServers::load(&KnownServers::default_path())
+                .map(|k| k.to_json_list())
+                .unwrap_or_default();
+
+            print_json(&HelperInfo {
+                lan_ip,
+                identity_key_path: id_path,
+                pubkey_b64,
+                wblk_server_bin,
+                setup_net_script,
+                net_buffers,
+                drives,
+                known_servers: known,
+            });
+        }
+        "scan-drives" => {
+            print_json(&scan_local_drives());
+        }
+        "net-check" => {
+            print_json(&check_net_buffers());
+        }
+        "known-list" => {
+            let store = KnownServers::load(&KnownServers::default_path())
+                .unwrap_or_else(|e| fail(&format!("failed to read known_servers: {e}")));
+            print_json(&store.to_json_list());
+        }
+        "known-pin" => {
+            let endpoint = args.get(2).unwrap_or_else(|| fail("usage: known-pin <endpoint> <pubkey_b64>"));
+            let b64 = args.get(3).unwrap_or_else(|| fail("usage: known-pin <endpoint> <pubkey_b64>"));
+            let pk = parse_pubkey_base64(b64).unwrap_or_else(|e| fail(&e));
+            let mut store = KnownServers::load(&KnownServers::default_path())
+                .unwrap_or_else(|e| fail(&format!("failed to load known_servers: {e}")));
+            store
+                .pin(endpoint, &pk)
+                .unwrap_or_else(|e| fail(&format!("failed to save known_servers: {e}")));
+            print_json(&store.to_json_list());
+        }
+        "known-remove" => {
+            let endpoint = args
+                .get(2)
+                .unwrap_or_else(|| fail("usage: known-remove <endpoint>"));
+            let mut store = KnownServers::load(&KnownServers::default_path())
+                .unwrap_or_else(|e| fail(&format!("failed to load known_servers: {e}")));
+            store
+                .remove(endpoint)
+                .unwrap_or_else(|e| fail(&format!("failed to save known_servers: {e}")));
+            print_json(&store.to_json_list());
+        }
+        "probe" => {
+            let endpoint = args
+                .get(2)
+                .unwrap_or_else(|| fail("usage: probe <endpoint> [--tofu | --pubkey <b64>]"));
+            let mut tofu = false;
+            let mut explicit_pk: Option<[u8; 32]> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--tofu" => tofu = true,
+                    "--pubkey" => {
+                        let b64 = args.get(i + 1).unwrap_or_else(|| fail("--pubkey requires value"));
+                        explicit_pk = Some(parse_pubkey_base64(b64).unwrap_or_else(|e| fail(&e)));
+                        i += 1;
+                    }
+                    other => fail(&format!("unknown flag: {other}")),
+                }
+                i += 1;
+            }
+
+            let mut store = KnownServers::load(&KnownServers::default_path())
+                .unwrap_or_else(|e| fail(&format!("failed to load known_servers: {e}")));
+
+            let trust = if let Some(pk) = explicit_pk {
+                TrustMode::PinnedKey(pk)
+            } else if let Some(pinned) = store.lookup(endpoint.trim()) {
+                TrustMode::PinnedKey(pinned)
+            } else if tofu {
+                TrustMode::TrustOnFirstUse
+            } else {
+                fail(&format!(
+                    "server '{endpoint}' is not in known_servers; enable TOFU or pin its Ed25519 key"
+                ));
+            };
+
+            let res = probe_remote_server(endpoint, 0, trust).unwrap_or_else(|e| fail(&e));
+            store
+                .pin(&res.endpoint, &res.server_pubkey)
+                .unwrap_or_else(|e| fail(&format!("failed to pin server key: {e}")));
+            print_json(&res);
+        }
+        "bench" => {
+            let endpoint = args
+                .get(2)
+                .unwrap_or_else(|| fail("usage: bench <endpoint> <drive_id> <window> <mib> <read_ahead_0_or_1>"));
+            let drive_id: u16 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let window: u16 = args
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64);
+            let transfer_mib: u64 = args
+                .get(5)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+            let read_ahead = args.get(6).map(|s| s == "1" || s == "true").unwrap_or(true);
+
+            let store = KnownServers::load(&KnownServers::default_path())
+                .unwrap_or_else(|e| fail(&format!("failed to load known_servers: {e}")));
+            let pinned_pk = store.lookup(endpoint.trim()).unwrap_or_else(|| {
+                fail(&format!(
+                    "server '{endpoint}' is not pinned in known_servers; scan/probe first"
+                ))
+            });
+
+            let report = run_remote_benchmark(
+                endpoint,
+                pinned_pk,
+                drive_id,
+                window,
+                transfer_mib,
+                read_ahead,
+                |msg| eprintln!("{msg}"),
+            )
+            .unwrap_or_else(|e| fail(&e));
+            print_json(&report);
+        }
+        other => fail(&format!("unknown command '{other}'")),
+    }
 }

@@ -4,3 +4,5 @@ dist/
 *.img
 *.raw
 *.key
+__pycache__/
+*.pyc
