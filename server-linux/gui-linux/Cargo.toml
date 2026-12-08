@@ -1,0 +1,21 @@
+[package]
+name = "wblk-server-gui"
+version = "1.0.0"
+edition = "2021"
+description = "Linux/Debian x86_64 desktop console for Wireless Block Bridge (WBLK v1)"
+
+[[bin]]
+name = "wblk-server-gui"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+libc = "0.2"
+wblk-server = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

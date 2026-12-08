@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Wireless Block Bridge
+GenericName=Encrypted Raw Block Storage Console
+Comment=Expose or connect raw block storage over encrypted UDP (WBLK v1)
+Exec=/usr/local/bin/wblk-server-gui
+Icon=wireless-block-bridge
+Terminal=false
+Categories=System;Network;Utility;
+Keywords=storage;ssd;block;udp;wblk;encryption;
+StartupWMClass=wblk-server-gui
