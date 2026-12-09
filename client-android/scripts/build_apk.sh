@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+BUILD_MODE="${1:-debug}"
+if [ "$BUILD_MODE" != "debug" ] && [ "$BUILD_MODE" != "release" ]; then
+  echo "Usage: $0 [debug|release]" >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 VOL_ANDROID="/Volumes/New Volume/Android"
@@ -65,10 +71,31 @@ mkdir -p "$JNI_ARM64" "$JNI_ARMV7"
 cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libwblk_android.so" "$JNI_ARM64/libwblk_android.so"
 cp "$CARGO_TARGET_DIR/armv7-linux-androideabi/release/libwblk_android.so" "$JNI_ARMV7/libwblk_android.so"
 
-echo "==> 2. Building Android APK (minSdk 29 / Android 10)..."
+echo "==> 2. Building Android APK ($BUILD_MODE, minSdk 29 / Android 10)..."
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ANDROID_DIR/local.properties"
-(cd "$ANDROID_DIR" && ./gradlew assembleDebug --no-daemon --max-workers=2 --console=plain)
 
-APK="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+if [ "$BUILD_MODE" = "release" ]; then
+  if [ -z "${WBLK_KEYSTORE_PATH:-}" ] && [ -f "$HOME/.config/wblk/android-release.env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$HOME/.config/wblk/android-release.env"
+    set +a
+  fi
+  if [ -z "${WBLK_KEYSTORE_PATH:-}" ] || [ ! -f "${WBLK_KEYSTORE_PATH:-}" ]; then
+    echo "Error: WBLK_KEYSTORE_PATH not set or missing ($HOME/.config/wblk/android-release.env)." >&2
+    exit 1
+  fi
+  (cd "$ANDROID_DIR" && ./gradlew assembleRelease --no-daemon --max-workers=2 --console=plain)
+  APK="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+  APKSIGNER="$(ls -1d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$APKSIGNER" ]; then
+    echo "==> Verifying APK signature..."
+    "$APKSIGNER" verify --print-certs "$APK"
+  fi
+else
+  (cd "$ANDROID_DIR" && ./gradlew assembleDebug --no-daemon --max-workers=2 --console=plain)
+  APK="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
+fi
+
 echo "==> Built APK: $APK"
 ls -lh "$APK"

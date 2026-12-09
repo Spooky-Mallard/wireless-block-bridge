@@ -7,5 +7,7 @@ app/src/main/jniLibs/
 *.apk
 *.aab
 *.so
+*.jks
+*.keystore
 .DS_Store
 .idea/
