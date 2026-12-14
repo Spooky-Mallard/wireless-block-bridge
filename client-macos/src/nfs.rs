@@ -5,7 +5,7 @@
 //!   directly in userspace over WBLK (read-only), completely bypassing macOS `diskimagesiod` and
 //!   Tuxera NTFS.
 //! - **Hardened Raw Image (`NfsMountMode::Raw`)**: Exposes `<label>.img` + `INFO.txt` with
-//!   `soft,intr,timeo=150,retrans=3,rsize=1048576,wsize=1048576` mount options for `hdiutil` RW/RO.
+//!   `readahead=4,soft,intr,dumbtimer,timeo=150,retrans=3,deadtimeout=0,rsize=1048576,wsize=1048576` mount options for `hdiutil` RW/RO.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -513,7 +513,7 @@ impl Drop for NfsLoopbackServer {
 pub fn mount_macos_nfs(port: u16, mountpoint: &Path, read_only: bool) -> io::Result<()> {
     std::fs::create_dir_all(mountpoint)?;
     let mut opts = format!(
-        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,soft,intr,timeo=150,retrans=3"
+        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,readahead=4,soft,intr,dumbtimer,timeo=150,retrans=3,deadtimeout=0"
     );
     if read_only {
         opts.push_str(",rdonly");
@@ -558,7 +558,7 @@ fn handle_tcp_conn(mut stream: TcpStream, ctx: Arc<NfsContext>, shutdown: Arc<At
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
     while !shutdown.load(Ordering::Relaxed) {
-        let record = match read_rpc_record(&mut stream) {
+        let record = match read_rpc_record(&mut stream, &shutdown) {
             Ok(Some(rec)) => rec,
             Ok(None) => break,
             Err(e)
@@ -576,16 +576,46 @@ fn handle_tcp_conn(mut stream: TcpStream, ctx: Arc<NfsContext>, shutdown: Arc<At
     }
 }
 
-fn read_rpc_record(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+fn read_exact_continuing(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    allow_initial_timeout: bool,
+    shutdown: &AtomicBool,
+) -> io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if allow_initial_timeout && filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-RPC record",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                if allow_initial_timeout && filled == 0 {
+                    return Err(e);
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn read_rpc_record(stream: &mut TcpStream, shutdown: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
     let mut full = Vec::new();
     loop {
         let mut hdr = [0u8; 4];
-        match stream.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && full.is_empty() => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+        if !read_exact_continuing(stream, &mut hdr, full.is_empty(), shutdown)? {
+            return Ok(None);
         }
         let mark = u32::from_be_bytes(hdr);
         let is_last = (mark & 0x8000_0000) != 0;
@@ -598,7 +628,9 @@ fn read_rpc_record(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
         }
         let start = full.len();
         full.resize(start + len, 0);
-        stream.read_exact(&mut full[start..])?;
+        if !read_exact_continuing(stream, &mut full[start..], false, shutdown)? {
+            return Ok(None);
+        }
         if is_last {
             return Ok(Some(full));
         }

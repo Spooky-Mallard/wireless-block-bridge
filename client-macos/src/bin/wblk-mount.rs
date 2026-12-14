@@ -404,7 +404,7 @@ fn main() {
         let mounted = if cli.no_auto_mount {
             let ro_flag = if eff_ro { ",rdonly" } else { "" };
             println!(
-                " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,soft,intr,timeo=150,retrans=3{ro_flag} 127.0.0.1:/ \"{}\"",
+                " Manual Mount : /sbin/mount_nfs -o nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,readahead=4,soft,intr,dumbtimer,timeo=150,retrans=3,deadtimeout=0{ro_flag} 127.0.0.1:/ \"{}\"",
                 cli.mountpoint.display()
             );
             false
