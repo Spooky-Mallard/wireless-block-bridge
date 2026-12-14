@@ -15,9 +15,10 @@ use wblk_server::crypto::{
 };
 use wblk_server::metrics::MetricsSnapshot;
 use wblk_server::protocol::{
-    chunk_range, decode_write_ack, encode_read_req, HandshakeBody, Header, MsgType, NackBitmap,
-    WriteAckStatus, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE, CHUNKS_PER_BLOCK, FLAG_END_OF_BLOCK,
-    FLAG_SYNC_FLUSH, HEADER_SIZE, MAX_UDP_PAYLOAD,
+    chunk_range, decode_write_ack, encode_len_prefixed_str, encode_read_req, FileOp, FileStatus,
+    HandshakeBody, Header, MsgType, NackBitmap, WriteAckStatus, BLOCK_SIZE, CAP_O_DIRECT_ACTIVE,
+    CHUNKS_PER_BLOCK, FILE_FLAG_ACK_REQ, FILE_FLAG_LAST, FILE_OPEN_CREATE, FILE_OPEN_READ,
+    FILE_OPEN_WRITE, FLAG_END_OF_BLOCK, FLAG_SYNC_FLUSH, HEADER_SIZE, MAX_UDP_PAYLOAD,
 };
 use wblk_server::server::{run_server, ServerConfig, TargetSpec};
 
@@ -681,4 +682,115 @@ fn coalesced_64_block_read_with_tx_pacer() {
         assert_eq!(masks.get(&lba), Some(&0b111));
         assert_eq!(reassembled[&lba], deterministic_block(lba));
     }
+}
+
+#[test]
+fn file_share_same_drive_rekey_preserves_open_handles() {
+    let test_dir = PathBuf::from("target/test-images").join("file-share-rekey");
+    let _ = fs::remove_dir_all(&test_dir);
+    let share_dir = test_dir.join("share");
+    fs::create_dir_all(&share_dir).unwrap();
+
+    let id_path = test_dir.join("server_ed25519.key");
+    let id = IdentityKey::load_or_generate(&id_path).unwrap();
+    let identity_pk = id.public_key_bytes();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        targets: vec![TargetSpec::Share {
+            path: share_dir.clone(),
+            label: Some("TestShare".to_string()),
+        }],
+        identity_key_path: id_path,
+        read_only: false,
+        allow_mounted: false,
+        allow_buffered_fallback: true,
+        metrics_interval_ms: 0,
+        max_mbps: 0,
+        quiet: true,
+    };
+    let sh = Arc::clone(&shutdown);
+    let srv_handle = thread::spawn(move || run_server(cfg, sh, None, Some(tx)));
+    let addr = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("share server failed to start");
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    sock.connect(addr).unwrap();
+
+    let (pending, init_pkt) = ClientHandshakePending::start(0).unwrap();
+    sock.send(&init_pkt).unwrap();
+    let mut resp_buf = [0u8; 1500];
+    let n = sock.recv(&mut resp_buf).unwrap();
+    let (mut sess, _body) = pending.finish(&resp_buf[..n], &identity_pk).unwrap();
+
+    // Open a file for RW create on the share.
+    let mut open_pt = Vec::new();
+    open_pt.push(FileOp::Open as u8);
+    open_pt.extend_from_slice(&(FILE_OPEN_READ | FILE_OPEN_WRITE | FILE_OPEN_CREATE).to_le_bytes());
+    assert!(encode_len_prefixed_str(&mut open_pt, "rekey_persist.bin"));
+    let mut wire = [0u8; MAX_UDP_PAYLOAD];
+    let n = sess
+        .seal_frame_into(MsgType::FileReq, 0, 0, 1, 0, &open_pt, &mut wire)
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+    let (_hdr, pt) = recv_decrypted(&sock, &mut sess);
+    assert_eq!(pt[0], FileOp::Open as u8);
+    assert_eq!(pt[1], FileStatus::Ok as u8);
+    let handle_id = u32::from_le_bytes(pt[2..6].try_into().unwrap());
+
+    // Rekey on the same drive_id (0) using the same client socket (peer address).
+    let (pending2, init2) = ClientHandshakePending::start(0).unwrap();
+    sock.send(&init2).unwrap();
+    let n = sock.recv(&mut resp_buf).unwrap();
+    let (mut sess2, _body2) = pending2.finish(&resp_buf[..n], &identity_pk).unwrap();
+
+    // WriteData using the pre-rekey handle_id must succeed (must NOT return InvalidHandle).
+    let payload_data = b"hello across rekey!";
+    let mut write_pt = Vec::with_capacity(9 + payload_data.len());
+    write_pt.push(FileOp::WriteData as u8);
+    write_pt.extend_from_slice(&0u64.to_le_bytes());
+    write_pt.extend_from_slice(payload_data);
+    let n = sess2
+        .seal_frame_into(
+            MsgType::FileReq,
+            FILE_FLAG_ACK_REQ,
+            0,
+            2,
+            handle_id,
+            &write_pt,
+            &mut wire,
+        )
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+    let (_hdr, w_pt) = recv_decrypted(&sock, &mut sess2);
+    assert_eq!(w_pt[0], FileOp::WriteData as u8);
+    assert_eq!(
+        FileStatus::from_u8(w_pt[1]),
+        Some(FileStatus::Ok),
+        "open handle must remain valid across same-drive rekey"
+    );
+
+    // ReadData using the same handle_id must also succeed and return exact bytes.
+    let mut read_pt = [0u8; 21];
+    read_pt[0] = FileOp::ReadData as u8;
+    read_pt[1..9].copy_from_slice(&0u64.to_le_bytes());
+    read_pt[9..13].copy_from_slice(&(payload_data.len() as u32).to_le_bytes());
+    read_pt[13..21].copy_from_slice(&0u64.to_le_bytes());
+    let n = sess2
+        .seal_frame_into(MsgType::FileReq, 0, 0, 3, handle_id, &read_pt, &mut wire)
+        .unwrap();
+    sock.send(&wire[..n]).unwrap();
+    let (r_hdr, r_pt) = recv_decrypted(&sock, &mut sess2);
+    assert_eq!(r_pt[0], FileOp::ReadData as u8);
+    assert_eq!(FileStatus::from_u8(r_pt[1]), Some(FileStatus::Ok));
+    assert_ne!(r_hdr.flags & FILE_FLAG_LAST, 0);
+    assert_eq!(&r_pt[6..], payload_data);
+
+    shutdown.store(true, Ordering::SeqCst);
+    srv_handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&test_dir);
 }

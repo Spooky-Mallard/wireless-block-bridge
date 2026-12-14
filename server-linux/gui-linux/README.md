@@ -20,10 +20,10 @@ cargo build --release
 
 ```bash
 ./scripts/make_deb.sh
-# Outputs: ./dist/wireless-block-bridge-server_1.0.0_amd64.deb
+# Outputs: ./dist/wireless-block-bridge-server_1.2.0_amd64.deb
 ```
 
 Install locally:
 ```bash
-sudo dpkg -i ./dist/wireless-block-bridge-server_1.0.0_amd64.deb
+sudo dpkg -i ./dist/wireless-block-bridge-server_1.2.0_amd64.deb
 ```

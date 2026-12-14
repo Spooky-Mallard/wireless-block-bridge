@@ -1,6 +1,6 @@
 [package]
 name = "wblk-android-core"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Thin Android ARM64/ARMv7 JNI bindings over wblk-core (WBLK v1 + NTFS SAF streaming)"
 

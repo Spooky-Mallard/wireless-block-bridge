@@ -5,7 +5,7 @@
 //!   directly in userspace over WBLK (read-only), completely bypassing macOS `diskimagesiod` and
 //!   Tuxera NTFS.
 //! - **Hardened Raw Image (`NfsMountMode::Raw`)**: Exposes `<label>.img` + `INFO.txt` with
-//!   `hard,intr,timeo=300,retrans=5,rsize=1048576,wsize=1048576` mount options for `hdiutil` RW/RO.
+//!   `soft,intr,timeo=150,retrans=3,rsize=1048576,wsize=1048576` mount options for `hdiutil` RW/RO.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -513,7 +513,7 @@ impl Drop for NfsLoopbackServer {
 pub fn mount_macos_nfs(port: u16, mountpoint: &Path, read_only: bool) -> io::Result<()> {
     std::fs::create_dir_all(mountpoint)?;
     let mut opts = format!(
-        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,hard,intr,timeo=300,retrans=5"
+        "nolocks,vers=3,tcp,port={port},mountport={port},rsize=1048576,wsize=1048576,soft,intr,timeo=150,retrans=3"
     );
     if read_only {
         opts.push_str(",rdonly");
@@ -1419,7 +1419,8 @@ fn map_client_err_to_nfs(err: &ClientError) -> u32 {
         ClientError::OutOfRange { .. } => NFS3ERR_INVAL,
         ClientError::Pin(_) | ClientError::Crypto(_) => NFS3ERR_ACCES,
         ClientError::RemoteFile(st) => match st {
-            FileStatus::NotFound | FileStatus::InvalidHandle => NFS3ERR_NOENT,
+            FileStatus::NotFound => NFS3ERR_NOENT,
+            FileStatus::InvalidHandle => NFS3ERR_STALE,
             FileStatus::AlreadyExists => NFS3ERR_EXIST,
             FileStatus::PermissionDenied => NFS3ERR_ACCES,
             FileStatus::ReadOnly => NFS3ERR_ROFS,

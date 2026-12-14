@@ -51,8 +51,8 @@ impl ClientConfig {
             known_servers_path: KnownServers::default_path(),
             window_blocks: DEFAULT_CLIENT_WINDOW_BLOCKS,
             nack_timer: Duration::from_millis(2),
-            rekey_after_silence: Duration::from_millis(500),
-            io_timeout: Duration::from_secs(5),
+            rekey_after_silence: Duration::from_millis(2500),
+            io_timeout: Duration::from_secs(15),
             rekey_threshold: DEFAULT_REKEY_THRESHOLD,
             force_read_only: false,
         }
@@ -478,9 +478,10 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_retry = op_start;
         let mut rekeyed_for_silence = false;
-        let retry_interval = (self.srtt * 2)
+        let initial_retry = (self.srtt * 3)
             .max(self.config.nack_timer * 2)
-            .max(Duration::from_millis(8));
+            .max(Duration::from_millis(25));
+        let mut retry_interval = initial_retry;
 
         loop {
             while let Some(n) = self.socket.try_recv(&mut self.rx_buf)? {
@@ -497,6 +498,7 @@ impl ClientInner {
                     Ok((hdr, pt)) => {
                         last_valid_rx = Instant::now();
                         rekeyed_for_silence = false;
+                        retry_interval = initial_retry;
 
                         match hdr.msg_type {
                             MsgType::WriteAck => {
@@ -586,6 +588,7 @@ impl ClientInner {
                     last_valid_rx = Instant::now();
                     last_retry = last_valid_rx;
                     rekeyed_for_silence = true;
+                    retry_interval = initial_retry;
                     for b in 0..count {
                         if !acked[b] {
                             let seq = base_seq.wrapping_add(b as u32);
@@ -615,6 +618,7 @@ impl ClientInner {
                     }
                 }
                 last_retry = now;
+                retry_interval = (retry_interval * 2).min(Duration::from_millis(500));
             }
 
             let _ = self.socket.wait_readable(Duration::from_millis(2))?;

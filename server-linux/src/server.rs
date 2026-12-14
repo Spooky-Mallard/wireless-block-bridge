@@ -306,12 +306,15 @@ pub fn run_server(
                         let fp = crypto.fingerprint_hex();
                         let now = Instant::now();
                         if let Some(existing) = sessions.get_mut(&peer) {
+                            let switched_drive = existing.drive_id != active_id;
                             existing.drive_id = active_id;
                             existing.crypto = crypto;
                             existing.last_seen = now;
                             existing.tx_ring.clear();
                             existing.write_reassembler.clear();
-                            existing.file_state.clear();
+                            if switched_drive {
+                                existing.file_state.clear();
+                            }
                         } else {
                             if sessions.len() >= MAX_SESSIONS {
                                 if let Some(oldest_addr) = sessions

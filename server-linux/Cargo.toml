@@ -1,6 +1,6 @@
 [package]
 name = "wblk-server"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Secure, ultra-low-overhead UDP raw block storage server using O_DIRECT, recvmmsg/sendmmsg, and AES-256-GCM"
 

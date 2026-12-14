@@ -25,7 +25,7 @@ use crate::protocol::{
     FILE_OPEN_CREATE, FILE_OPEN_READ, FILE_OPEN_TRUNCATE, FILE_OPEN_WRITE, MAX_UDP_PAYLOAD,
 };
 
-const MAX_OPEN_HANDLES: usize = 64;
+const MAX_OPEN_HANDLES: usize = 256;
 const LIST_DIR_PACK_LIMIT: usize = 1360;
 
 #[derive(Debug, Clone)]

@@ -237,31 +237,87 @@ impl WblkClient {
     }
 
     /// Convenience helper for NFS stateless writes: open RW, write, close (preserving data).
+    /// Automatically re-opens and resumes if the server returns `InvalidHandle` (e.g., restart/eviction).
     pub fn file_write_at_path(
         &self,
         rel_path: &str,
         offset: u64,
         data: &[u8],
     ) -> Result<u64, ClientError> {
-        let (handle, meta) = self.file_open(rel_path, FILE_OPEN_READ | FILE_OPEN_WRITE)?;
-        let res = if data.is_empty() {
-            Ok(meta.size)
-        } else {
-            self.file_write_handle(handle, offset, data)
+        let (mut handle, meta) = self.file_open(rel_path, FILE_OPEN_READ | FILE_OPEN_WRITE)?;
+        if data.is_empty() {
+            let _ = self.file_close(handle);
+            return Ok(meta.size);
+        }
+
+        let mut done = 0usize;
+        let mut reopen_left = 2usize;
+
+        let res = loop {
+            let chunk_cap = (data.len() - done).min(MAX_WRITE_BATCH_BYTES);
+            match self.file_write_handle(handle, offset + done as u64, &data[done..done + chunk_cap])
+            {
+                Ok(new_size) => {
+                    done += chunk_cap;
+                    if done >= data.len() {
+                        break Ok(new_size);
+                    }
+                }
+                Err(ClientError::RemoteFile(FileStatus::InvalidHandle)) if reopen_left > 0 => {
+                    reopen_left -= 1;
+                    let (new_handle, _) =
+                        self.file_open(rel_path, FILE_OPEN_READ | FILE_OPEN_WRITE)?;
+                    handle = new_handle;
+                }
+                Err(e) => break Err(e),
+            }
         };
-        let _ = self.file_close(handle);
+
+        if !matches!(res, Err(ClientError::RemoteFile(FileStatus::InvalidHandle))) {
+            let _ = self.file_close(handle);
+        }
         res
     }
 
+    /// Convenience helper for NFS stateless reads: open RO, read, close.
+    /// Automatically re-opens and resumes if the server returns `InvalidHandle` (e.g., restart/eviction).
     pub fn file_read_at_path(
         &self,
         rel_path: &str,
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, ClientError> {
-        let (handle, _) = self.file_open(rel_path, FILE_OPEN_READ)?;
-        let res = self.file_read_handle(handle, offset, out);
-        let _ = self.file_close(handle);
+        let (mut handle, _) = self.file_open(rel_path, FILE_OPEN_READ)?;
+        if out.is_empty() {
+            let _ = self.file_close(handle);
+            return Ok(0);
+        }
+
+        let mut done = 0usize;
+        let mut reopen_left = 2usize;
+
+        let res = loop {
+            let chunk_cap = (out.len() - done).min(MAX_READ_BATCH_BYTES);
+            match self.file_read_handle(handle, offset + done as u64, &mut out[done..done + chunk_cap])
+            {
+                Ok(got) => {
+                    done += got;
+                    if got < chunk_cap || done >= out.len() {
+                        break Ok(done);
+                    }
+                }
+                Err(ClientError::RemoteFile(FileStatus::InvalidHandle)) if reopen_left > 0 => {
+                    reopen_left -= 1;
+                    let (new_handle, _) = self.file_open(rel_path, FILE_OPEN_READ)?;
+                    handle = new_handle;
+                }
+                Err(e) => break Err(e),
+            }
+        };
+
+        if !matches!(res, Err(ClientError::RemoteFile(FileStatus::InvalidHandle))) {
+            let _ = self.file_close(handle);
+        }
         res
     }
 }
@@ -342,12 +398,14 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_retry = op_start;
         let mut rekeyed_for_silence = false;
-        let retry_rto = (self.srtt * 3).max(Duration::from_millis(60));
+        let initial_retry = (self.srtt * 3).max(Duration::from_millis(60));
+        let mut retry_rto = initial_retry;
 
         loop {
             while let Some((hdr, pt)) = self.try_recv_file_resp()? {
                 last_valid_rx = Instant::now();
                 rekeyed_for_silence = false;
+                retry_rto = initial_retry;
 
                 if hdr.seq_id != seq_id || pt.len() < 2 || pt[0] != op as u8 {
                     continue;
@@ -378,6 +436,7 @@ impl ClientInner {
                     last_valid_rx = Instant::now();
                     last_retry = last_valid_rx;
                     rekeyed_for_silence = true;
+                    retry_rto = initial_retry;
                     self.send_file_req(0, 0, seq_id, handle_id, payload)?;
                     continue;
                 }
@@ -387,6 +446,7 @@ impl ClientInner {
                 self.maybe_proactive_rekey()?;
                 self.send_file_req(0, 0, seq_id, handle_id, payload)?;
                 last_retry = now;
+                retry_rto = (retry_rto * 2).min(Duration::from_millis(500));
             }
 
             let _ = self.socket.wait_readable(Duration::from_millis(5))?;
@@ -424,6 +484,9 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_req_retry = op_start;
         let mut rekeyed_for_silence = false;
+        let initial_retry = (self.srtt * 2).max(Duration::from_millis(12));
+        let mut retry_interval = initial_retry;
+        let mut retries = 0u32;
 
         let mut total_bytes: Option<usize> = None;
         let mut expected_mask: u64 = 0;
@@ -437,6 +500,7 @@ impl ClientInner {
             while let Some((hdr, pt)) = self.try_recv_file_resp()? {
                 last_valid_rx = Instant::now();
                 rekeyed_for_silence = false;
+                retry_interval = initial_retry;
 
                 if hdr.seq_id != seq_id || pt.len() < 2 || pt[0] != FileOp::ReadData as u8 {
                     continue;
@@ -493,6 +557,12 @@ impl ClientInner {
 
             if let Some(total) = total_bytes {
                 if (received_mask & expected_mask) == expected_mask {
+                    if retries == 0 && !gap_seen {
+                        let sample = op_start
+                            .elapsed()
+                            .clamp(Duration::from_millis(1), Duration::from_millis(100));
+                        self.srtt = (self.srtt * 7 + sample) / 8;
+                    }
                     if total > 0 {
                         out[..total].copy_from_slice(&buf[..total]);
                         self.stats.bytes_read += total as u64;
@@ -515,6 +585,7 @@ impl ClientInner {
                     last_valid_rx = Instant::now();
                     last_req_retry = last_valid_rx;
                     rekeyed_for_silence = true;
+                    retry_interval = initial_retry;
                     let missing = if expected_mask != 0 {
                         expected_mask & !received_mask
                     } else {
@@ -525,12 +596,13 @@ impl ClientInner {
                 }
             }
 
-            let retry_interval = (self.srtt * 2).max(Duration::from_millis(8));
             if total_bytes.is_none() {
                 if now.duration_since(last_req_retry) >= retry_interval {
                     self.maybe_proactive_rekey()?;
                     self.send_read_data_req(seq_id, handle_id, offset, req_len, 0)?;
                     last_req_retry = now;
+                    retries += 1;
+                    retry_interval = (retry_interval * 2).min(Duration::from_millis(500));
                 }
             } else if (gap_seen && now.duration_since(last_req_retry) >= self.config.nack_timer)
                 || (last_seen_flag && now.duration_since(last_valid_rx) >= self.config.nack_timer)
@@ -542,6 +614,8 @@ impl ClientInner {
                     self.send_read_data_req(seq_id, handle_id, offset, req_len, missing)?;
                     self.stats.nacks_sent += 1;
                     last_req_retry = now;
+                    retries += 1;
+                    retry_interval = (retry_interval * 2).min(Duration::from_millis(500));
                     gap_seen = false;
                     last_seen_flag = false;
                 }
@@ -573,13 +647,16 @@ impl ClientInner {
         let mut last_valid_rx = op_start;
         let mut last_retry = op_start;
         let mut rekeyed_for_silence = false;
-        let retry_interval = (self.srtt * 2).max(Duration::from_millis(15));
+        let initial_retry = (self.srtt * 3).max(Duration::from_millis(35));
+        let mut retry_interval = initial_retry;
+        let mut retries = 0u32;
         let mut pending_mask = expected_mask;
 
         loop {
             while let Some((hdr, pt)) = self.try_recv_file_resp()? {
                 last_valid_rx = Instant::now();
                 rekeyed_for_silence = false;
+                retry_interval = initial_retry;
 
                 if hdr.seq_id != seq_id || pt.len() < 2 || pt[0] != FileOp::WriteData as u8 {
                     continue;
@@ -595,12 +672,19 @@ impl ClientInner {
                 let new_size = u64::from_le_bytes(pt[10..18].try_into().unwrap());
                 let missing = expected_mask & !srv_mask;
                 if missing == 0 {
+                    if retries == 0 {
+                        let sample = op_start
+                            .elapsed()
+                            .clamp(Duration::from_millis(1), Duration::from_millis(100));
+                        self.srtt = (self.srtt * 7 + sample) / 8;
+                    }
                     self.stats.bytes_written += total as u64;
                     return Ok(new_size);
                 }
                 pending_mask = missing;
                 self.send_write_chunks(seq_id, handle_id, offset, data, pending_mask)?;
                 self.stats.retransmits_sent += pending_mask.count_ones() as u64;
+                retries += 1;
                 last_retry = Instant::now();
             }
 
@@ -618,6 +702,7 @@ impl ClientInner {
                     last_valid_rx = Instant::now();
                     last_retry = last_valid_rx;
                     rekeyed_for_silence = true;
+                    retry_interval = initial_retry;
                     self.send_write_chunks(seq_id, handle_id, offset, data, pending_mask)?;
                     continue;
                 }
@@ -627,7 +712,9 @@ impl ClientInner {
                 self.maybe_proactive_rekey()?;
                 self.send_write_chunks(seq_id, handle_id, offset, data, pending_mask)?;
                 self.stats.retransmits_sent += pending_mask.count_ones() as u64;
+                retries += 1;
                 last_retry = now;
+                retry_interval = (retry_interval * 2).min(Duration::from_millis(500));
             }
 
             let _ = self.socket.wait_readable(Duration::from_millis(2))?;
@@ -668,6 +755,9 @@ impl ClientInner {
             };
             self.send_file_req(flags, c as u16, seq_id, handle_id, &payload[..9 + slice.len()])?;
             self.stats.chunks_sent += 1;
+            if (pos + 1).is_multiple_of(16) && pos + 1 < indices.len() {
+                std::thread::sleep(Duration::from_micros(150));
+            }
         }
         Ok(())
     }
@@ -1049,6 +1139,220 @@ mod tests {
         assert_eq!(drive_fs.statfs().unwrap(), (4_000_000, 2_000_000, 1_900_000));
         drive_fs.delete_entry(&dir.doc_id, true).unwrap();
         assert!(drive_fs.list_dir(&drive_fs.root_doc_id()).unwrap().is_empty());
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn file_write_and_read_at_path_recover_from_invalid_handle() {
+        let tmp = std::env::temp_dir().join(format!("wblk_fc_recover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("share");
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("recover.bin");
+        File::create(&target).unwrap();
+        let known_path = tmp.join("known_servers");
+
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let server_addr = sock.local_addr().unwrap();
+
+        let id = MockServerIdentity::generate().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let root_srv = root.clone();
+
+        let srv_handle = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; MAX_UDP_PAYLOAD];
+            let mut sess: Option<(std::net::SocketAddr, SessionCrypto)> = None;
+            let mut handles: HashMap<u32, File> = HashMap::new();
+            let mut next_h = 1u32;
+            let mut w_mask = 0u64;
+            let mut w_seq = 0u32;
+            let mut write_batches = 0u32;
+            let mut read_batches = 0u32;
+
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let Ok(hdr) = Header::parse(&buf[..n]) else {
+                    continue;
+                };
+                if hdr.msg_type == MsgType::HandshakeInit {
+                    let body = HandshakeBody {
+                        protocol_version: PROTOCOL_VERSION,
+                        max_window_blocks: MAX_WINDOW_BLOCKS as u16,
+                        block_size: BLOCK_SIZE as u32,
+                        total_blocks: 1024,
+                        chunks_per_block: CHUNKS_PER_BLOCK as u16,
+                        max_chunk_payload: CHUNK0_SIZE as u16,
+                        capabilities: CAP_FILE_MODE | CAP_MULTI_DRIVE_CATALOG,
+                        active_drive_id: 0,
+                        drives: vec![DriveCatalogEntry {
+                            drive_id: 0,
+                            flags: DRIVE_FLAG_FILE_MODE,
+                            block_size: 4096,
+                            total_blocks: 1024,
+                            label: "ShareRW".to_string(),
+                        }],
+                    };
+                    if let Ok((resp, sc)) = server_process_handshake(&buf[..n], &id, 0, &body) {
+                        let _ = sock.send_to(&resp, peer);
+                        sess = Some((peer, sc));
+                    }
+                    continue;
+                }
+                let Some((sp, ref mut sc)) = sess else { continue };
+                if sp != peer {
+                    continue;
+                }
+                let Ok((dh, pt)) = sc.open_frame_in_place(&mut buf[..n]) else {
+                    continue;
+                };
+                if dh.msg_type != MsgType::FileReq || pt.is_empty() {
+                    continue;
+                }
+                let op = pt[0];
+                let args = &pt[1..];
+                let send_pkt = |sc: &mut SessionCrypto,
+                                out: &mut [u8; MAX_UDP_PAYLOAD],
+                                flags: u8,
+                                chunk_idx: u16,
+                                lba: u32,
+                                body: &[u8]| {
+                    let len = sc
+                        .seal_frame_into(
+                            MsgType::FileResp,
+                            flags,
+                            chunk_idx,
+                            dh.seq_id,
+                            lba,
+                            body,
+                            out,
+                        )
+                        .unwrap();
+                    let _ = sock.send_to(&out[..len], peer);
+                };
+
+                match FileOp::from_u8(op).unwrap() {
+                    FileOp::Open => {
+                        let fl = u16::from_le_bytes([args[0], args[1]]);
+                        let (rel, _) = decode_len_prefixed_str(&args[2..]).unwrap();
+                        let p = root_srv.join(rel.trim_start_matches('/'));
+                        let f = OpenOptions::new()
+                            .read((fl & FILE_OPEN_READ) != 0)
+                            .write((fl & (FILE_OPEN_WRITE | FILE_OPEN_CREATE | FILE_OPEN_TRUNCATE)) != 0)
+                            .open(&p)
+                            .unwrap();
+                        let sz = f.metadata().unwrap().len();
+                        let hid = next_h;
+                        next_h += 1;
+                        handles.insert(hid, f);
+                        let mut resp = vec![op, FileStatus::Ok as u8];
+                        resp.extend_from_slice(&hid.to_le_bytes());
+                        let mut mb = [0u8; FILE_META_SIZE];
+                        FileMeta {
+                            file_id: 2,
+                            size: sz,
+                            modified_ms: 1_700_000_000_000,
+                            created_ms: 1_700_000_000_000,
+                            mode_flags: FILE_MODE_BIT_WRITABLE,
+                        }
+                        .encode(&mut mb);
+                        resp.extend_from_slice(&mb);
+                        send_pkt(sc, &mut out, 0, 0, hid, &resp);
+                    }
+                    FileOp::Close => {
+                        handles.remove(&dh.lba);
+                        send_pkt(sc, &mut out, 0, 0, 0, &[op, FileStatus::Ok as u8]);
+                    }
+                    FileOp::WriteData => {
+                        // Drop handles once during the second batch to force mid-transfer InvalidHandle.
+                        if w_seq != dh.seq_id {
+                            w_seq = dh.seq_id;
+                            w_mask = 0;
+                            write_batches += 1;
+                            if write_batches == 2 {
+                                handles.clear();
+                            }
+                        }
+                        let Some(f) = handles.get(&dh.lba) else {
+                            send_pkt(sc, &mut out, 0, 0, dh.lba, &[op, FileStatus::InvalidHandle as u8]);
+                            continue;
+                        };
+                        let off = u64::from_le_bytes(args[0..8].try_into().unwrap());
+                        f.write_all_at(&args[8..], off).unwrap();
+                        w_mask |= 1u64 << dh.chunk_idx;
+                        if (dh.flags & FILE_FLAG_ACK_REQ) != 0 {
+                            let sz = f.metadata().unwrap().len();
+                            let mut resp = [0u8; 18];
+                            resp[0] = op;
+                            resp[1] = FileStatus::Ok as u8;
+                            resp[2..10].copy_from_slice(&w_mask.to_le_bytes());
+                            resp[10..18].copy_from_slice(&sz.to_le_bytes());
+                            send_pkt(sc, &mut out, 0, 0, dh.lba, &resp);
+                        }
+                    }
+                    FileOp::ReadData => {
+                        read_batches += 1;
+                        if read_batches == 2 {
+                            handles.clear();
+                        }
+                        let Some(f) = handles.get(&dh.lba) else {
+                            send_pkt(
+                                sc,
+                                &mut out,
+                                FILE_FLAG_LAST,
+                                0,
+                                dh.lba,
+                                &[op, FileStatus::InvalidHandle as u8],
+                            );
+                            continue;
+                        };
+                        let off = u64::from_le_bytes(args[0..8].try_into().unwrap());
+                        let rlen = u32::from_le_bytes(args[8..12].try_into().unwrap()) as usize;
+                        let mut data = vec![0u8; rlen];
+                        let got = f.read_at(&mut data, off).unwrap();
+                        data.truncate(got);
+                        let nc = got.div_ceil(FILE_DATA_CHUNK_SIZE).max(1);
+                        for c in 0..nc {
+                            let s = c * FILE_DATA_CHUNK_SIZE;
+                            let e = (s + FILE_DATA_CHUNK_SIZE).min(got);
+                            let mut pkt = vec![op, FileStatus::Ok as u8];
+                            pkt.extend_from_slice(&(got as u32).to_le_bytes());
+                            if s < got {
+                                pkt.extend_from_slice(&data[s..e]);
+                            }
+                            let fl = if c + 1 == nc { FILE_FLAG_LAST } else { 0 };
+                            send_pkt(sc, &mut out, fl, c as u16, dh.lba, &pkt);
+                        }
+                    }
+                    _ => {
+                        send_pkt(sc, &mut out, 0, 0, 0, &[op, FileStatus::IoError as u8]);
+                    }
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::new(server_addr);
+        cfg.tofu = true;
+        cfg.known_servers_path = known_path;
+        let client = WblkClient::connect(cfg).unwrap();
+
+        let payload: Vec<u8> = (0..(130 * 1024)).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let new_sz = client.file_write_at_path("recover.bin", 0, &payload).unwrap();
+        assert_eq!(new_sz, payload.len() as u64);
+
+        let mut read_back = vec![0u8; payload.len()];
+        let got = client
+            .file_read_at_path("recover.bin", 0, &mut read_back)
+            .unwrap();
+        assert_eq!(got, payload.len());
+        assert_eq!(read_back, payload);
 
         stop.store(true, Ordering::SeqCst);
         let _ = srv_handle.join();

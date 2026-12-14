@@ -1465,14 +1465,15 @@ class WblkWindow(Adw.ApplicationWindow):
             if not self.launch_file_share_script:
                 self._show_toast("launch_file_share.sh script not found")
                 return
-            devs = [
-                d["path"]
+            selected_share_drives = [
+                d
                 for d in self.local_drives
                 if self.selected_drives.get(d["path"], False) and d.get("share_safe", False)
             ]
-            if not devs:
+            if not selected_share_drives:
                 self._show_toast("Select at least one shareable drive")
                 return
+            devs = [d["path"] for d in selected_share_drives]
             args = [
                 self.launch_file_share_script,
                 "--server-bin",
@@ -1494,7 +1495,14 @@ class WblkWindow(Adw.ApplicationWindow):
                 args.append("--read-only")
             for p in devs:
                 args.extend(["--device", p])
-            needs_root = os.geteuid() != 0
+            req_mode = os.R_OK if ro else (os.R_OK | os.W_OK)
+            all_mounted_accessible = all(
+                bool(d.get("mountpoint"))
+                and os.path.isdir(d["mountpoint"])
+                and os.access(d["mountpoint"], req_mode)
+                for d in selected_share_drives
+            )
+            needs_root = (os.geteuid() != 0) and (not all_mounted_accessible)
         else:
             args = [
                 self.server_bin,
@@ -2253,8 +2261,9 @@ class WblkWindow(Adw.ApplicationWindow):
 
 
 class WblkApplication(Adw.Application):
-    def __init__(self) -> None:
+    def __init__(self, auto_start: bool = False) -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.auto_start = auto_start
 
     def do_activate(self) -> None:
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
@@ -2274,6 +2283,15 @@ class WblkApplication(Adw.Application):
             info = run_helper_json(["info"])
             win = WblkWindow(self, info)
         win.present()
+        if self.auto_start:
+            self.auto_start = False
+
+            def _trigger_auto_start() -> bool:
+                if win.server_proc is None:
+                    win._start_server()
+                return False
+
+            GLib.idle_add(_trigger_auto_start)
 
 
 def run_self_check() -> int:
@@ -2308,8 +2326,10 @@ def run_self_check() -> int:
 def main() -> int:
     if "--self-check" in sys.argv[1:]:
         return run_self_check()
-    app = WblkApplication()
-    return app.run(sys.argv)
+    auto_start = "--auto-start" in sys.argv[1:]
+    gtk_argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--auto-start"]]
+    app = WblkApplication(auto_start=auto_start)
+    return app.run(gtk_argv)
 
 
 if __name__ == "__main__":
