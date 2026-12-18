@@ -45,3 +45,9 @@ Instead of TCP, SMB, or NFS, Wireless Block Bridge streams 4,096-byte logical bl
    ```bash
    sudo ./target/release/wblk-server --device /dev/sdX --bind 0.0.0.0:9876
    ```
+
+## License
+
+Copyright 2026 Matthew Mumbere (Spooky-Mallard)
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this project except in compliance with the License. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for details.

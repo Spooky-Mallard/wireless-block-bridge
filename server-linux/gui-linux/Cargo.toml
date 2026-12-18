@@ -2,6 +2,7 @@
 name = "wblk-gui-helper"
 version = "1.2.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Rust WBLK v1 protocol, drive discovery, and benchmark helper for the Linux GTK4 GUI"
 
 [[bin]]

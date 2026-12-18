@@ -2,6 +2,7 @@
 name = "wblk-core"
 version = "1.2.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Cross-platform encrypted UDP WBLK v1 client engine, read-ahead prefetcher, and cached-extent NTFS reader"
 
 [lib]
